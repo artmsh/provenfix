@@ -35,20 +35,28 @@
                [[] {}])
        first))
 
-(defn check
-  "Analyses `paths` (files or directories). Options:
-     :specs  compiled specs (see load-specs) or a user spec map
-     :ns-filter predicate on namespace symbols"
-  [{:keys [paths specs mode] :or {mode :bugs}}]
-  (let [specs (if (contains? specs :fns) specs (spec/compile-specs (spec/merge-user-specs (builtin-specs) specs)))
-        files (fe/source-files paths)
-        parsed (mapv fe/analyze-file files)
-        fns (apply merge (map :fns parsed))
+(defn compile-user-specs [specs]
+  (if (contains? specs :fns) specs (spec/compile-specs (spec/merge-user-specs (builtin-specs) specs))))
+
+(defn analyze-parsed
+  "Runs the analysis over already parsed files ({file parsed})."
+  [specs parsed mode]
+  (let [fns (apply merge (map :fns (vals parsed)))
         result (analyze/analyze-program specs fns :mode mode)]
     (assoc result
            :findings (dedupe-findings (:findings result))
-           :errors (vec (mapcat (fn [p] (map #(assoc % :file (:file p)) (:errors p))) parsed))
-           :files files)))
+           :errors (vec (mapcat (fn [p] (map #(assoc % :file (:file p)) (:errors p))) (vals parsed)))
+           :files (vec (sort (keys parsed)))
+           :parsed parsed)))
+
+(defn check
+  "Analyses `paths` (files or directories). Options:
+     :specs  compiled specs (see load-specs) or a user spec map
+     :mode   :bugs (default) or :verify"
+  [{:keys [paths specs mode] :or {mode :bugs}}]
+  (let [specs (compile-user-specs specs)
+        parsed (into (sorted-map) (for [f (fe/source-files paths)] [f (fe/analyze-file f)]))]
+    (assoc (analyze-parsed specs parsed mode) :specs specs)))
 
 ;; ---------------------------------------------------------------- rendering
 

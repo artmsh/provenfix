@@ -113,15 +113,14 @@
 ;; ---------------------------------------------------------------- reading
 
 (defn- read-forms
-  "Reads all forms of `file` with positions, in namespace `ns-sym`."
-  [file ns-sym]
+  "Reads all forms of source text with positions, in namespace `ns-sym`."
+  [text label ns-sym]
   (binding [*ns* (the-ns ns-sym)
             reader/*read-eval* false]
-    (with-open [r (io/reader file)]
-      (let [rdr (rt/indexing-push-back-reader (java.io.PushbackReader. r) 1 (str file))]
-        (loop [acc []]
-          (let [form (reader/read {:eof ::eof :read-cond :allow :features #{:clj}} rdr)]
-            (if (= ::eof form) acc (recur (conj acc form)))))))))
+    (let [rdr (rt/indexing-push-back-reader (rt/string-push-back-reader text) 1 label)]
+      (loop [acc []]
+        (let [form (reader/read {:eof ::eof :read-cond :allow :features #{:clj}} rdr)]
+          (if (= ::eof form) acc (recur (conj acc form))))))))
 
 (defn- file-ns [file]
   (with-open [r (java.io.PushbackReader. (io/reader file))]
@@ -135,35 +134,42 @@
         i (if (= :with-meta (:op i)) (:expr i) i)]
     (when (= :fn (:op i)) i)))
 
+(defn analyze-source
+  "Analyses source `text` as the contents of `file` in the already loaded
+  namespace `ns-sym` (no evaluation). Used for patched candidates."
+  [file text ns-sym]
+  (let [forms (read-forms text file ns-sym)]
+    (binding [*ns* (the-ns ns-sym)]
+      (reduce
+       (fn [acc form]
+         (if (and (seq? form) (#{'ns 'comment} (first form)))
+           acc
+           (try
+             (let [ast (ana/analyze form (ana/empty-env))
+                   defs (if (def-node? ast) [ast]
+                            (filter def-node? (when (= :do (:op ast))
+                                                (conj (vec (:statements ast)) (:ret ast)))))]
+               (reduce (fn [acc d]
+                         (if-let [f (fn-init d)]
+                           (assoc-in acc [:fns (symbol (str ns-sym) (str (:name d)))]
+                                     {:arities (mapv #(lower-fn-method % file) (:methods f))
+                                      :loc (loc-of d file)})
+                           acc))
+                       acc defs))
+             (catch Throwable t
+               (update acc :errors conj {:form (pr-str (take 2 form))
+                                         :msg (.getMessage t)})))))
+       {:ns ns-sym :file file :fns {} :errors []}
+       forms))))
+
 (defn analyze-file
-  "Returns {:ns sym :file path :fns {var-sym {:arities [...] :loc ..}} :errors [..]}."
+  "Loads the file's namespace, then analyses its source.
+  Returns {:ns sym :file path :fns {var-sym {:arities [...] :loc ..}} :errors [..]}."
   [file]
   (let [file (str file)
         ns-sym (file-ns file)]
     (require ns-sym)
-    (let [forms (read-forms file ns-sym)]
-      (binding [*ns* (the-ns ns-sym)]
-        (reduce
-         (fn [acc form]
-           (if (and (seq? form) (#{'ns 'comment} (first form)))
-             acc
-             (try
-               (let [ast (ana/analyze form (ana/empty-env))
-                     defs (if (def-node? ast) [ast]
-                              (filter def-node? (when (= :do (:op ast))
-                                                  (conj (vec (:statements ast)) (:ret ast)))))]
-                 (reduce (fn [acc d]
-                           (if-let [f (fn-init d)]
-                             (assoc-in acc [:fns (symbol (str ns-sym) (str (:name d)))]
-                                       {:arities (mapv #(lower-fn-method % file) (:methods f))
-                                        :loc (loc-of d file)})
-                             acc))
-                         acc defs))
-               (catch Throwable t
-                 (update acc :errors conj {:form (pr-str (take 2 form))
-                                           :msg (.getMessage t)})))))
-         {:ns ns-sym :file file :fns {} :errors []}
-         forms)))))
+    (analyze-source file (slurp file) ns-sym)))
 
 (defn source-files
   "Clojure source files under the given paths (files or directories)."

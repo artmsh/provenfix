@@ -29,7 +29,7 @@
        "  provenfix fix   [opts] PATH...    propose (or --apply) verified patches\n"
        "  provenfix diff  [opts] PATH...    new/fixed violations and contract drift vs --base\n"))
 
-(defn- spec-files [opts]
+(defn spec-files* [opts]
   (let [given (:specs opts)]
     (if (seq given) given
         (filter #(.exists (io/file %)) [".provenfix/specs.edn"]))))
@@ -63,7 +63,7 @@
         (println (count findings) "finding(s)"))))
 
 (defn run-check [opts paths]
-  (let [r (core/check {:paths paths :specs (core/load-specs (spec-files opts))
+  (let [r (core/check {:paths paths :specs (core/load-specs (spec-files* opts))
                        :mode (if (:verify opts) :verify :bugs)})]
     (binding [*out* *err*]
       (doseq [e (:errors r)] (println "analysis error:" (:file e) (:form e) "-" (:msg e)))
@@ -73,7 +73,7 @@
     (if (some (comp (:fail-on opts) :kind) (:findings r)) 1 0)))
 
 (defn run-infer [opts paths]
-  (let [r (core/check {:paths paths :specs (core/load-specs (spec-files opts))})]
+  (let [r (core/check {:paths paths :specs (core/load-specs (spec-files* opts))})]
     (doseq [[[sym _] s] (sort-by (comp str key) (:summaries r))
             :when (or (nil? (:fn opts)) (= sym (:fn opts)))]
       (println (core/format-summary sym s)))

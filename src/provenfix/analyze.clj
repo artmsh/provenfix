@@ -71,6 +71,8 @@
     (swap! (:findings ctx) conj
            (assoc finding
                   :msg (let [m (:msg finding)] (if (fn? m) (m pv) m))
+                  :handle-src (some->> (:obligation finding) re/values (remove pure/constant?) (sort-by str) first pv str)
+                  :event-src (some-> finding :event :v pv str)
                   :fn (:fn ctx)
                   :path-kind (if (= :throw (:k st)) :throw :normal)
                   :witness (mapv (fn [e] (assoc (select-keys e [:l :v :loc]) :name (pv (:v e)))) (:hist st))))))

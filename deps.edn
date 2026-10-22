@@ -4,6 +4,7 @@
         org.clojure/tools.cli {:mvn/version "1.1.230"}
         org.clojure/data.json {:mvn/version "2.5.2"}
         rewrite-clj/rewrite-clj {:mvn/version "1.2.54"}
+        dev.weavejester/cljfmt {:mvn/version "0.15.6"}
         metosin/malli {:mvn/version "0.20.3"}}
  :aliases
  {:test {:extra-paths ["test" "test-resources"]
