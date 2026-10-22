@@ -55,3 +55,15 @@
 (defn ^{:provenfix/expect #{}}
   singleton-closed [f]
   (run! #(.close %) [(io/reader f)]))
+
+(defn ^{:provenfix/expect #{}}
+  merged-response [k f headers]
+  (merge headers (reader-under-computed-key k f)))
+
+(defn ^{:provenfix/expect #{}}
+  conj-then-close-all [rs f]
+  (run! #(.close %) (conj rs (io/reader f))))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  merged-and-dropped [k f headers]
+  (count (merge headers (reader-under-computed-key k f))))

@@ -187,19 +187,34 @@
             (if (= :fn (:kind cl)) (vals (select-keys (:env cl) (locals-in (:arities cl)))) []))
     (consume* st v loc)))
 
+(defn- owned-by
+  "Predicate on canonical terms: v itself and what it holds. Owning a map owns
+  its fields, so (reset! a {:connection c}) hands c over too."
+  [st v]
+  (let [c (canon st)
+        cv (c v)
+        fields (into #{} (comp (filter #(and (pure/path? %) (= cv (c (second %))))) (map c))
+                     (tree-seq coll? seq (:pi st)))]
+    (fn [x] (or (= cv x) (= cv (pure/root x)) (contains? fields x)))))
+
 (defn- consume*
   [st v loc]
   (let [c (canon st)
-        cv (c v)]
+        owned? (owned-by st v)]
     (-> st
         (update :hist conj {:l ::consume :v v :loc loc})
-        ;; owning a map owns its fields: (reset! a {:connection c}) hands c over too
-        (update :obls (fn [os]
-                        (let [fields (into #{} (comp (filter #(and (pure/path? %) (= cv (c (second %)))))
-                                                     (map c))
-                                           (tree-seq coll? seq (:pi st)))
-                              owned? (fn [x] (or (= cv x) (= cv (pure/root x)) (contains? fields x)))]
-                          (filterv (fn [o] (not-any? #(owned? (c %)) (re/values (:f o)))) os)))))))
+        (update :obls (fn [os] (filterv (fn [o] (not-any? #(owned? (c %)) (re/values (:f o)))) os))))))
+
+(declare elem)
+
+(defn- transfer
+  "Obligations on what `from` holds now name the representative element of
+  `to` (merge/into/concat/conj build one collection out of several)."
+  [st from to]
+  (let [c (canon st)
+        owned? (owned-by st from)]
+    (update st :obls (fn [os]
+                       (mapv (fn [o] (update o :f re/map-values #(if (owned? (c %)) (elem to) %))) os)))))
 
 ;; ---------------------------------------------------------------- pure helpers
 
@@ -493,6 +508,21 @@
       clojure.core/first (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
                            [(set-val st (elem a))])
       clojure.core/count (when (= 1 (count args)) (count-of ctx st a))
+      (clojure.core/merge clojure.core/into clojure.core/concat clojure.core/vec clojure.core/set)
+      (let [r (fresh ctx)]
+        [(set-val (reduce #(transfer %1 %2 r) st (filter #(and (term? %) (not (pure/constant? %))) args)) r)])
+      clojure.core/conj
+      (when (seq args)
+        (let [r (fresh ctx)
+              st (if (and (term? a) (not (pure/constant? a))) (transfer st a r) st)
+              ;; the added items are themselves elements
+              st (reduce (fn [st x] (if (and (term? x) (not (pure/constant? x)))
+                                      (let [c (canon st) cx (c x)]
+                                        (update st :obls (fn [os] (mapv (fn [o] (update o :f re/map-values #(if (= cx (c %)) (elem r) %))) os))))
+                                      st))
+                         st (rest args))]
+          (for [pi (pure/add (:pi st) (if (next args) [:= [:get r empty-key] false] [:and]))]
+            (-> st (assoc :pi pi) (set-val r)))))
       clojure.core/chunk-first (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
                                  (let [c (fresh ctx)]
                                    (for [pi (pure/add (:pi st) [:and [:= (elem c) (elem a)] [:= [:get c empty-key] false]])]
