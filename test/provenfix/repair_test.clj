@@ -20,7 +20,10 @@
                  ['corpus.paper/fig3-main :alias-guard]
                  ['corpus.paper/reuse-port :branch]
                  ['corpus.paper/host-lookup :nil-guard]}
-   "wrappers.clj" #{['corpus.wrappers/leaky-user :finally]}})
+   "wrappers.clj" #{['corpus.wrappers/leaky-user :finally]}
+   "realworld.clj" #{['corpus.realworld/first-byte-inline :bind-inline]
+                     ['corpus.realworld/first-line-threaded :bind-inline]
+                     ['corpus.realworld/wrapper-leaked :with-open]}})
 
 (def results
   (delay

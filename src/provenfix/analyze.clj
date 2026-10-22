@@ -561,6 +561,10 @@
                             [:not= [:get a k] v]))
         (when (pure/constant? (:dispatch impl)) [:= [:get a k] (:dispatch impl)])))))
 
+(def ^:private closeable-class?
+  (memoize (fn [cname]
+             (boolean (try (.isAssignableFrom java.lang.AutoCloseable (Class/forName cname)) (catch Throwable _ false))))))
+
 (defn- assignable? [to from]
   (or (= to from)
       (try (.isAssignableFrom (Class/forName to) (Class/forName from)) (catch Throwable _ false))))
@@ -677,7 +681,11 @@
       (if-let [summ (interop-summary ctx target (count args))]
         (apply-summary ctx st summ args loc
                        (symbol (or (:class target) "?") (str (if (= :new (:kind target)) "new" (str "." (:method target))))))
-        (unknown-call ctx st :interop)))))
+        (let [st (if (and (= :new (:kind target)) (closeable-class? (:class target)))
+                   ;; an unspecified Closeable wrapper (decorator convention) owns what it wraps
+                   (reduce #(consume %1 %2 loc) st (filter #(and (term? %) (not (pure/constant? %))) args))
+                   st)]
+          (unknown-call ctx st :interop))))))
 
 ;; ---------------------------------------------------------------- evaluation
 

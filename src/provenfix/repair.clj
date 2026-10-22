@@ -253,6 +253,75 @@
         text))
     (catch Exception _ text)))
 
+(defn- node-at
+  "The form (list or token) that starts exactly at [line col]."
+  [zloc {:keys [line column]}]
+  (when (and line column)
+    (loop [l (z/find-last-by-pos zloc [line column])]
+      (cond (nil? l) nil
+            (= [line column] (z/position l)) l
+            :else (recur (z/up l))))))
+
+(defn- handle-name [text callee]
+  (fresh-local text (let [n (str/lower-case (str callee))]
+                      (cond (re-find #"conn" n) "conn"
+                            (re-find #"reader" n) "rdr"
+                            (re-find #"writer" n) "w"
+                            :else "in"))))
+
+(defn- top-form [l]
+  (loop [l l] (if (or (nil? (z/up l)) (= :forms (z/tag (z/up l)))) l (recur (z/up l)))))
+
+(defn- thread-step
+  "Applies one threading step to h as -> / ->> would."
+  [hd h step]
+  (cond (not= :list (z/tag step)) (str "(" (z/string step) " " h ")")
+        (= "->" hd) (let [[f & args] (map z/string (children step))]
+                      (str "(" (str/join " " (concat [f h] args)) ")"))
+        :else (str "(" (str/join " " (concat (map z/string (children step)) [h])) ")")))
+
+(defn- constructor?
+  "(Foo. x) / (new Foo x) / a bare Foo. thread step: the wrapper may keep the
+  handle after a binding around it closes."
+  [l]
+  (let [s (if (= :list (z/tag l)) (some-> (head-sym l) name) (z/string l))]
+    (boolean (and s (or (= "new" s) (re-find #"^[\w.$]*[A-Z][\w$]*\.$" s))))))
+
+(defn- t-bind-inline
+  "A handle opened as an argument and never bound: bind it around its
+  consumer. Inside a -> / ->> thread, split the thread after the step that
+  opens it: (-> x a (Open.) b c) => (with-open [h (-> x a (Open.))] (-> h b c))."
+  [zloc origin-loc rel ns-sym]
+  (when-let [open (node-at zloc origin-loc)]
+    (let [up (z/up open)
+          h (handle-name (z/string (top-form open)) (:callee rel))
+          bind (fn [init body]
+                 (if (and (:interop? rel) (= ".close" (name (:key rel))))
+                   (str "(with-open [" h " " init "]\n" body ")")
+                   (str "(let [" h " " init "]\n(try " body "\n(finally " (call-text ns-sym rel h) ")))")))]
+      (when (and up (= :list (z/tag up)))
+        (let [kids (vec (children up))
+              hd (some-> (head-sym up) name)
+              idx (count (take-while #(not= (z/position %) (z/position open)) kids))]
+          (cond
+            (#{"->" "->>"} hd)
+            (let [before (subvec kids 1 (inc idx))
+                  after (subvec kids (inc idx))]
+              (when (and (seq after) (not (constructor? (peek after))))
+                (z/root-string
+                 (z/replace up (p/parse-string
+                                (bind (if (= 1 (count before))
+                                        (z/string (first before))
+                                        (str "(" hd " " (str/join "\n" (map z/string before)) ")"))
+                                      (if (= 1 (count after))
+                                        (thread-step hd h (first after))
+                                        (str "(" hd " " h "\n" (str/join "\n" (map z/string after)) ")"))))))))
+
+            (and (pos? idx) (not (#{"let" "loop" "binding" "with-open" "fn" "defn" "defn-"} hd))
+                 (not (constructor? up)))
+            (let [consumer (z/string (z/up (z/replace open (n/token-node (symbol h)))))]
+              (z/root-string (z/replace up (p/parse-string (bind (z/string open) consumer)))))))))))
+
 ;; ---------------------------------------------------------------- candidates
 
 (defn- same-file? [loc file] (= (str (:file loc)) (str file)))
@@ -281,6 +350,8 @@
          (for [rel releases
                :let [release (call-text ns-sym rel handle-src)]
                [label f] (concat
+                          (when-not bf
+                            [[:bind-inline #(t-bind-inline zl (:loc origin) (assoc rel :callee (:callee origin)) ns-sym)]])
                           (when (and branch (= :normal path-kind))
                             [[:branch #(t-branch zl branch release text)]])
                           (when bf
@@ -289,7 +360,10 @@
                              (when (:interop? rel) [[:with-open #(t-with-open zl bf release text)]])
                              [[:finally #(t-finally zl bf release text)]]
                              (when (= :normal path-kind) [[:tail #(t-tail zl bf release text)]]))))]
-           {:template label :release release :text (try (f) (catch Exception _ nil))}))
+           {:template label
+            ;; bind-inline names the handle itself
+            :release (when-not (= :bind-inline label) release)
+            :text (try (f) (catch Exception _ nil))}))
 
        :violation
        (let [unchecked? (re-find #"unchecked" (name rule))
@@ -383,8 +457,9 @@
       (when (seq applied)
         (print (unified-diff file (slurp file) text))
         (doseq [{:keys [finding template release]} applied]
-          (println (format ";; fixed %s %s in %s via %s %s" (name (:kind finding)) (:rule finding) (:fn finding)
-                           (name template) (or release ""))))
+          (println (str (format ";; fixed %s %s in %s via %s" (name (:kind finding)) (:rule finding) (:fn finding)
+                                (name template))
+                        (when release (str " " release)))))
         (when (:apply opts) (spit file text)))
       (doseq [u unfixed]
         (println (format ";; no verified repair: %s" (core/format-finding (dissoc u :witness))))))

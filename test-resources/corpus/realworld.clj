@@ -64,3 +64,29 @@
    (for [f fs]
      (with-open [w (java.io.BufferedWriter. (java.io.FileWriter. ^String f))]
        (.write w "x")))))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]
+                            [:java.closeable/must-close :leak :throw]}}
+  first-line-threaded
+  "Opened mid-thread: the repair splits the thread at the obligated step."
+  [^bytes ba]
+  (-> ba
+      (java.io.ByteArrayInputStream.)
+      (java.util.zip.GZIPInputStream.)
+      (java.io.InputStreamReader. "UTF-8")
+      (java.io.BufferedReader.)
+      (.readLine)))
+
+(defn ^{:provenfix/expect #{}}
+  handed-to-closeable-wrapper
+  "An unspecified Closeable wrapper takes ownership of what it wraps."
+  [f]
+  (java.io.PushbackReader. (io/reader f)))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  handed-to-plain-wrapper
+  "org.xml.sax.InputSource is not Closeable: the reader still needs a close.
+  Binding it around the constructor would close it under the wrapper, so no
+  repair is offered."
+  [f]
+  (org.xml.sax.InputSource. (io/reader f)))
