@@ -5,5 +5,9 @@
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 aliases="${PROVENFIX_ALIASES:-}"
-exec clojure -J-Dprovenfix.home="$here" -Sdeps "{:aliases {:provenfix {:extra-deps {io.github.art/provenfix {:local/root \"$here\"}}}}}" \
+# The analyser is provenfix's own machinery: projects that pin an older
+# tools.analyzer.jvm (often to quiet core.async/pedestal warnings) must not
+# downgrade it, or Clojure 1.12 forms (Class/.method) fail to analyse.
+analyzer=$(grep -o 'org.clojure/tools.analyzer.jvm {:mvn/version "[^"]*"}' "$here/deps.edn")
+exec clojure -J-Dprovenfix.home="$here" -Sdeps "{:aliases {:provenfix {:extra-deps {io.github.art/provenfix {:local/root \"$here\"}} :override-deps {${analyzer}}}}}" \
   -M${aliases}:provenfix -m provenfix.main "$@"

@@ -5,9 +5,6 @@
           :use   {corpus.db/execute!  {:handle 0 :throws true :arity 2}}}
   :pool/conn {:open  {corpus.db/acquire-conn {:handle :ret :fails-when [:nil? :ret] :arity 1}}
               :close {corpus.db/release-conn {:handle 0}}
-              :use   {corpus.db/query {:handle 0 :arity 2}}}
-  :io/stream {:open  {java.io.FileInputStream/new {:handle :ret :arity 1}}
-              :close {java.io.Closeable/.close {:handle 0}}
-              :use   {java.io.InputStream/.read {:handle 0}}}}
+              :use   {corpus.db/query {:handle 0 :arity 2}}}}
  :brackets
  {corpus.db/transact {:invokes 1 :lifecycle :pg/tx}}}

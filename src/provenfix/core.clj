@@ -10,7 +10,9 @@
 
 (defn read-edn [f] (edn/read-string {:default tagged-literal} (slurp f)))
 
-(defn builtin-specs [] (read-edn (io/resource "provenfix/builtin.edn")))
+(defn builtin-specs []
+  (spec/merge-user-specs (read-edn (io/resource "provenfix/builtin.edn"))
+                         (read-edn (io/resource "provenfix/libs.edn"))))
 
 (defn load-specs
   "Built-ins, then each spec file (later files win)."
@@ -110,7 +112,7 @@
          (str "\n    path: "
               (str/join " → " (for [{:keys [l name loc]} witness
                                     :when (not= l :provenfix.analyze/consume)]
-                                (str (re/show-event [l name]) "@" (:line loc))))))))
+                                (str (re/show-event [l (symbol name)]) "@" (:line loc))))))))
 
 (defn format-summary [sym {:keys [pre cases]}]
   (str sym "\n"

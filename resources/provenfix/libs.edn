@@ -1,0 +1,34 @@
+;; Library lifecycles shipped with provenfix (merged after builtin.edn, before
+;; project specs). Entries only fire when a call resolves to the named var or
+;; class, so packs for libraries a project does not use are inert.
+;;
+;; Every java.lang.AutoCloseable is one lifecycle: an untyped (.close x) cannot
+;; tell a stream from a connection, and with-open closes all of them alike.
+;; Wrappers that close what they wrap take ownership with :consumes.
+{:lifecycles
+ {:java/closeable
+  {:open
+   {clojure.java.io/reader        {:handle :ret :consumes [0] :throws true}
+    clojure.java.io/writer        {:handle :ret :consumes [0] :throws true}
+    clojure.java.io/input-stream  {:handle :ret :consumes [0] :throws true}
+    clojure.java.io/output-stream {:handle :ret :consumes [0] :throws true}
+    java.io.FileInputStream/new   {:handle :ret :arity 1 :throws true}
+    java.io.FileOutputStream/new  {:handle :ret :arity 1 :throws true}
+    java.io.FileReader/new        {:handle :ret :arity 1 :throws true}
+    java.io.FileWriter/new        {:handle :ret :arity 1 :throws true}
+    java.io.InputStreamReader/new {:handle :ret :consumes [0] :arity 1}
+    java.io.OutputStreamWriter/new {:handle :ret :consumes [0] :arity 1}
+    java.io.BufferedReader/new    {:handle :ret :consumes [0] :arity 1}
+    java.io.BufferedWriter/new    {:handle :ret :consumes [0] :arity 1}
+    java.io.PushbackReader/new    {:handle :ret :consumes [0] :arity 1}
+    ;; subclasses match by assignability: Buffered*, Data*, GZIP*, commons-io BOMInputStream, ...
+    java.io.FilterInputStream/new  {:handle :ret :consumes [0] :arity 1}
+    java.io.FilterOutputStream/new {:handle :ret :consumes [0] :arity 1}
+    java.util.zip.GZIPInputStream/new  {:handle :ret :consumes [0] :arity 1 :throws true}
+    java.util.zip.GZIPOutputStream/new {:handle :ret :consumes [0] :arity 1 :throws true}
+    next.jdbc/get-connection      {:handle :ret :arity 1 :throws true}
+    next.jdbc/prepare             {:handle :ret :arity 2 :throws true}}
+   :close
+   {java.lang.AutoCloseable/.close {:handle 0 :requires-open false}
+    ;; slurp reads to the end and closes (via with-open) whatever it was given, even when it throws
+    clojure.core/slurp {:handle 0 :requires-open false :throws :closed}}}}}

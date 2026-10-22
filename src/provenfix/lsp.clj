@@ -115,7 +115,7 @@
    (vec (for [{:keys [l name loc]} (:witness f)
               :when (and loc (not= l :provenfix.analyze/consume))]
           {:location {:uri (path->uri (abs-path root (:file loc))) :range (lsp-range loc)}
-           :message (re/show-event [l name])}))})
+           :message (re/show-event [l (symbol name)])}))})
 
 (defn- error->diagnostic [e]
   {:range {:start {:line 0 :character 0} :end {:line 0 :character 1}}

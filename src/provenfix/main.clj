@@ -88,7 +88,9 @@
             :warnings (:warnings r)}))
     (emit-findings (:format opts) (:findings r)))
   (let [unloaded (filter #(str/starts-with? (str (:msg %)) "load failed") (:errors r))]
-    (cond (seq unloaded)
+    (cond (empty? (:files r))
+          (do (binding [*out* *err*] (println "no Clojure source files under the given paths")) 2)
+          (seq unloaded)
           (do (binding [*out* *err*]
                 (println (count unloaded) "file(s) did not load; their contracts are unchecked"))
               2)

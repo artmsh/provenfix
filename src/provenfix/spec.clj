@@ -57,14 +57,18 @@
 
 (defn compile-core
   "One user triplet spec -> internal summary."
-  [k {:keys [args pre post future throws rule on-throw] :as spec}]
+  [k {:keys [args pre post future throws rule on-throw consumes] :as spec}]
   (let [args (or args (formals (or (:arity spec) 1)))
         rule (or rule (keyword (str k) "future"))
         pre* (vec (for [[π θ opts] (normalise-cases pre)]
                     {:when π :req (re/desugar θ) :rule (or (:rule opts) (keyword (str k) "pre"))}))
         cases (vec (for [[π θ] (or (not-empty (normalise-cases post)) [[true :eps]])
                          pi (pure/add [] π)]
-                     {:pi pi :trace (trace->steps θ) :ret nil :thrown? false :future []}))
+                     ;; :consumes — ownership of these arguments passes to the result
+                     ;; (io/reader over a stream: closing the reader closes the stream)
+                     {:pi pi
+                      :trace (into (mapv (fn [i] [:consume (nth args i)]) consumes) (trace->steps θ))
+                      :ret nil :thrown? false :future []}))
         fut (for [[π θ opts] (normalise-cases future)]
               {:when π :f (re/desugar θ) :rule (or (:rule opts) rule)
                :on-throw (or (:on-throw opts) on-throw :must)})
@@ -73,7 +77,9 @@
      :args args
      :pre pre*
      :cases (cond-> cases
-              throws (conj {:pi [] :trace [] :ret nil :thrown? true :future []}))
+              ;; :throws-post — what has happened when it throws (slurp closes even then)
+              throws (conj {:pi [] :trace (trace->steps (or (:throws-post spec) :eps))
+                            :ret nil :thrown? true :future []}))
      :source :primitive}))
 
 ;; ---------------------------------------------------------------- lifecycles
@@ -104,8 +110,8 @@
         spec-of (fn [opts n]
                   (let [args (or (:args opts) (formals (max n (or (:arity opts) 0))))]
                     args))
-        arity-for (fn [{:keys [handle arity]}]
-                    (max (or arity 0) (if (number? handle) (inc handle) 0)))]
+        arity-for (fn [{:keys [handle arity consumes]}]
+                    (apply max (or arity 0) (if (number? handle) (inc handle) 0) (map inc consumes)))]
     (merge
      (into {} (for [[k {:keys [handle fails-when] :as o}] open
                     :let [args (spec-of o (arity-for o))
@@ -113,6 +119,7 @@
                           fails (some-> fails-when (subst-ret h))]]
                 [k {:args args
                     :throws (:throws o)
+                    :consumes (:consumes o)
                     ;; a successfully opened handle is never a boolean
                     :post (if fails
                             [[fails :eps] [[:and [:not fails] [:not= h false]] [:ev (:open L) h]]]
@@ -124,7 +131,8 @@
                     :let [args (spec-of o (arity-for o))
                           h (handle-value args handle)]]
                 [k {:args args
-                    :throws (:throws o)
+                    :throws (boolean (:throws o))
+                    :throws-post (when (= :closed (:throws o)) [:ev (:close L) h])
                     :pre (if requires-open [[true [:P [:ev (:open L) h]] {:rule (:not-open L)}]] [])
                     :post [[true [:ev (:close L) h]]]
                     :future [[true (walk/postwalk-replace {'h h} after-close)
@@ -198,7 +206,22 @@
      :throw-policy (merge default-throw-policy throw-policy)
      :never-throws (set (:never-throws user))}))
 
+(defn- lifecycle-fns [m]
+  (set (for [[_ lc] (:lifecycles m) role [:open :close :use] k (keys (get lc role))] k)))
+
+(defn- shadow
+  "Removes from earlier lifecycles every function a later source models, so a
+  project spec for java.io.FileInputStream/new replaces the shipped one instead
+  of producing two competing summaries."
+  [earlier later]
+  (let [ks (into (lifecycle-fns later) (keys (:specs later)))]
+    (update earlier :lifecycles
+            (fn [lcs] (into {} (for [[n lc] lcs]
+                                 [n (reduce (fn [lc role] (update lc role #(apply dissoc % ks))) lc [:open :close :use])]))))))
+
 (defn merge-user-specs
-  "Combines several user spec maps (built-ins, project, libraries)."
+  "Combines several user spec maps (built-ins, libraries, project); later wins."
   [& ms]
-  (apply merge-with (fn [a b] (if (map? a) (merge a b) (into (vec a) b))) ms))
+  (reduce (fn [acc m]
+            (merge-with (fn [a b] (if (map? a) (merge a b) (into (vec a) b))) (shadow acc m) m))
+          {} ms))
