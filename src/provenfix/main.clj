@@ -1,7 +1,7 @@
 (ns provenfix.main
   "CLI. Runs inside the target project's classpath (see bin/provenfix)."
   (:gen-class)
-  (:require [clojure.data.json :as json]
+  (:require [jsonista.core :as json]
             [clojure.java.io :as io]
             [clojure.pprint :as pp]
             [clojure.string :as str]
@@ -63,8 +63,8 @@
 (defn- emit-findings [fmt findings]
   (case fmt
     "edn" (pp/pprint (mapv #(dissoc % :witness) findings))
-    "json" (println (json/write-str (jsonable findings)))
-    "sarif" (println (json/write-str (sarif findings)))
+    "json" (println (json/write-value-as-string (jsonable findings)))
+    "sarif" (println (json/write-value-as-string (sarif findings)))
     "raw" nil
     (do (doseq [f findings] (println (core/format-finding f)) (println))
         (println (count findings) "finding(s)"))))

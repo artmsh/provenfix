@@ -3,7 +3,7 @@
   editors run next to clojure-lsp.
 
   Runs inside the target project's classpath (frontend F1 loads namespaces), so
-  it adds no dependencies beyond data.json: the LSP base protocol is framed here
+  it adds no dependencies beyond jsonista: the LSP base protocol is framed here
   rather than through lsp4clj, whose core.async/promesa/cheshire stack would be
   injected into every analysed project. Messages are handled one at a time;
   analysis is serial anyway and an edit must be analysed before the next code
@@ -11,7 +11,7 @@
 
   Buffers are analysed as text on every change (no evaluation); a save reloads
   the namespace so new macros and vars become visible."
-  (:require [clojure.data.json :as json]
+  (:require [jsonista.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [provenfix.core :as core]
@@ -47,12 +47,12 @@
                 (let [k (.read in buf off (- n off))]
                   (when (neg? k) (throw (ex-info "truncated message" {})))
                   (recur (+ off k)))))
-            (json/read-str (String. buf StandardCharsets/UTF_8) :key-fn keyword)))
+            (json/read-value buf json/keyword-keys-object-mapper)))
         (let [[k v] (str/split line #":\s*" 2)]
           (recur (assoc headers (str/lower-case k) v)))))))
 
 (defn write-message [^OutputStream out msg]
-  (let [body (.getBytes ^String (json/write-str (assoc msg :jsonrpc "2.0")) StandardCharsets/UTF_8)]
+  (let [^bytes body (json/write-value-as-bytes (assoc msg :jsonrpc "2.0"))]
     (locking out
       (.write out (.getBytes (str "Content-Length: " (alength body) "\r\n\r\n") StandardCharsets/US_ASCII))
       (.write out body)

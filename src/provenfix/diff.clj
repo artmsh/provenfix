@@ -215,7 +215,7 @@
                  :spec-files spec-files :mode (if (:verify opts) :verify :bugs)})]
     (case (:format opts)
       "edn" (prn r)
-      "sarif" (println ((requiring-resolve 'clojure.data.json/write-str)
+      "sarif" (println ((requiring-resolve 'jsonista.core/write-value-as-string)
                         ((requiring-resolve 'provenfix.main/sarif) (:new r))))
       (do
         (doseq [f (:new r)] (println "NEW" (core/format-finding f)) (println))
