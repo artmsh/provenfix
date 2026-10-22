@@ -16,9 +16,11 @@
     :throw {:ex}             :try {:body :catches [{:class :local :body}] :finally}
     :opaque {:args}"
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.tools.analyzer.jvm :as ana]
             [clojure.tools.reader :as reader]
-            [clojure.tools.reader.reader-types :as rt]))
+            [clojure.tools.reader.reader-types :as rt]
+            [clojure.walk :as walk]))
 
 (defn- class-name [c]
   (cond (class? c) (.getName ^Class c)
@@ -134,6 +136,23 @@
         i (if (= :with-meta (:op i)) (:expr i) i)]
     (when (= :fn (:op i)) i)))
 
+(defn- normalise-gensyms
+  "Renames compiler/macro gensyms (p__13186, loop_4521, ...) in a lowered
+  definition to ordinals in creation order, so the IR of unchanged source is
+  identical across JVMs (cache keys, `diff` summaries). Symbols that occur in
+  the source text are user names and are left alone."
+  [entry text]
+  (let [gensym-re #"^(.*?_)(\d+)((?:__#\d+)?)$"
+        found (for [x (tree-seq coll? seq entry)
+                    :when (and (symbol? x) (nil? (namespace x)))
+                    :let [[_ prefix n suffix] (re-find gensym-re (name x))]
+                    :when (and n (not (str/includes? text (str prefix n))))]
+                [x prefix (Long/parseLong n) suffix])
+        ordinal (zipmap (sort (distinct (map #(nth % 2) found))) (range))
+        smap (into {} (for [[x prefix n suffix] found]
+                        [x (symbol (str prefix "g" (ordinal n) suffix))]))]
+    (if (seq smap) (walk/postwalk-replace smap entry) entry)))
+
 (defn analyze-source
   "Analyses source `text` as the contents of `file` in the already loaded
   namespace `ns-sym` (no evaluation). Used for patched candidates."
@@ -152,8 +171,10 @@
                (reduce (fn [acc d]
                          (if-let [f (fn-init d)]
                            (assoc-in acc [:fns (symbol (str ns-sym) (str (:name d)))]
-                                     {:arities (mapv #(lower-fn-method % file) (:methods f))
-                                      :loc (loc-of d file)})
+                                     (normalise-gensyms
+                                      {:arities (mapv #(lower-fn-method % file) (:methods f))
+                                       :loc (loc-of d file)}
+                                      text))
                            acc))
                        acc defs))
              (catch Throwable t
@@ -168,8 +189,14 @@
   [file]
   (let [file (str file)
         ns-sym (file-ns file)]
-    (require ns-sym)
-    (analyze-source file (slurp file) ns-sym)))
+    (try (require ns-sym)
+         (analyze-source file (slurp file) ns-sym)
+         (catch Throwable t
+           ;; a namespace that does not load has no analysable forms; keep the rest of the run
+           {:ns ns-sym :file file :fns {}
+            :errors [{:form (pr-str (list 'ns ns-sym))
+                      :msg (str "load failed: " (.getMessage t)
+                                (some->> (.getCause t) .getMessage (str " — ")))}]}))))
 
 (defn source-files
   "Clojure source files under the given paths (files or directories)."

@@ -1,7 +1,8 @@
 (ns provenfix.corpus-test
   "AC3/AC4: exact finding sets on the lifecycle and wrapper corpus, in the
   default bug-finding mode. Expectations live in var metadata."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.edn]
+            [clojure.test :refer [deftest is testing]]
             [provenfix.core :as core]))
 
 (def corpus-dir "test-resources/corpus")
@@ -45,3 +46,25 @@
     (testing "the latent alias violation appears only under --verify"
       (is (some #(and (= 'corpus.lifecycle/commit-then-use (:fn %)) (:assumed %)) (:findings verify)))
       (is (not-any? :assumed (:findings bugs))))))
+
+(deftest cache-round-trips-through-edn
+  (let [specs (core/load-specs [(str corpus-dir "/specs.edn") (str corpus-dir "/paper-specs.edn")])
+        cold (core/check {:paths [corpus-dir] :specs specs :cache {}})
+        cache (clojure.edn/read-string {:default tagged-literal}
+                                       (binding [*print-length* nil *print-level* nil] (pr-str (:cache cold))))
+        warm (core/check {:paths [corpus-dir] :specs specs :cache cache})]
+    (is (seq cache))
+    (is (= (:cache cold) cache) "cache entries survive pr-str/edn")
+    (is (= (:summaries cold) (:summaries warm)))
+    (is (= (map #(dissoc % :witness) (:findings cold))
+           (map #(dissoc % :witness) (:findings warm))))))
+
+(deftest baseline-suppresses-one-occurrence-per-entry
+  (let [{:keys [findings]} (run-corpus)
+        f (java.io.File/createTempFile "baseline" ".edn")]
+    (core/write-baseline! (str f) findings)
+    (is (empty? (core/subtract-findings findings (core/read-baseline (str f)))))
+    (let [dropped (first findings)
+          partial (remove #{(core/finding-key dropped)} (core/read-baseline (str f)))]
+      (is (= (filter #(= (core/finding-key dropped) (core/finding-key %)) findings)
+             (core/subtract-findings findings partial))))))

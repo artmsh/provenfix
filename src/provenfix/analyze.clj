@@ -75,7 +75,7 @@
                   :event-src (some-> finding :event :v pv str)
                   :fn (:fn ctx)
                   :path-kind (if (= :throw (:k st)) :throw :normal)
-                  :witness (mapv (fn [e] (assoc (select-keys e [:l :v :loc]) :name (pv (:v e)))) (:hist st))))))
+                  :witness (mapv (fn [e] (assoc (select-keys e [:l :v :loc]) :name (str (pv (:v e))))) (:hist st))))))
 
 (defn- canon [st] (pure/canon-of (:pi st)))
 
@@ -592,6 +592,13 @@
                   (and (pure/path? t) (or (= 'ret (pure/root t)) (ps (pure/root t)))) 2
                   :else 3))))
 
+(defn- canonical
+  "Order-free parts of a summary (conjunctions, case/pre/future sets) in a
+  fixed order: path exploration order depends on fresh-value numbering, which
+  shifts when callee summaries come from the cache."
+  [xs]
+  (vec (sort-by pr-str (distinct xs))))
+
 (defn- finish
   "Turns the final states of one arity into a summary and reports leaks."
   [ctx {:keys [params]} states]
@@ -641,24 +648,24 @@
                                      :let [cv (c v)]
                                      :when (and (not (pure/constant? cv)) (expressible? cv))]
                                  (if (= ::consume l) [:consume cv] [l cv])))]]
-          {:pi (pure/project pi keep?)
+          {:pi (canonical (pure/project pi keep?))
            :trace trace
            :ret nil
            :thrown? (= :throw (:k st))
-           :future futures})
+           :future (canonical futures)})
         pres (for [st states
                    r (:reqs st)
                    :let [c (pure/canon-fn (:pi st) (rank-fn params))
                          eq (when-let [[_ a b] (:alias-eq r)] [:= (c a) (c b)])
                          vs (concat (map c (re/values (:req r))) (rest eq))]
                    :when (every? #(or (pure/constant? %) (pre-keep? (pure/root %))) vs)]
-               (cond-> {:when (pure/->formula (pure/project (:pi st) pre-keep?))
+               (cond-> {:when (pure/->formula (canonical (pure/project (:pi st) pre-keep?)))
                         :req (re/map-values (:req r) c)
                         :rule (:rule r)}
                  eq (assoc :alias-eq eq)))]
     {:args params
-     :pre (vec (distinct pres))
-     :cases (vec (distinct cases))
+     :pre (canonical pres)
+     :cases (canonical cases)
      :source :inferred}))
 
 (defn analyze-arity
@@ -712,27 +719,52 @@
   (if variadic? [sym [:variadic (dec (count params))]] [sym (count params)]))
 
 (defn analyze-program
-  "fns: {var-sym {:arities [...] :loc ..}}. Returns {:summaries :findings :warnings}."
-  [specs fns & {:keys [max-iterations mode] :or {max-iterations 4 mode :bugs}}]
+  "fns: {var-sym {:arities [...] :loc ..}}. Returns {:summaries :findings :warnings :cache}.
+  :cache maps [var hash] -> {:summaries :findings} for non-recursive vars; the
+  hash covers the var's IR (with locations), its callees' summaries, the specs
+  and the mode, so a hit is exactly what re-analysis would produce."
+  [specs fns & {:keys [max-iterations mode cache] :or {max-iterations 4 mode :bugs cache {}}}]
   (let [ctx (make-ctx specs mode)
         fns (into {} (remove (fn [[s _]] (get-in specs [:fns s]))) fns)
         graph (into {} (for [[s {:keys [arities]}] fns]
-                         [s (into #{} (filter fns) (calls-in arities))]))]
+                         [s (into #{} (filter fns) (calls-in arities))]))
+        all-calls (into {} (for [[s {:keys [arities]}] fns] [s (calls-in arities)]))
+        spec-fp (hash specs)
+        new-cache (atom {})]
     (doseq [scc (sccs graph)]
       (let [in-scc (set scc)
             ctx* (assoc ctx :defs (into {} (for [s (keys fns)] [s {:in-scc? (contains? in-scc s)}])))
-            recursive? (or (> (count scc) 1) (contains? (graph (first scc)) (first scc)))]
-        (loop [i 0]
-          (let [before @(:summaries ctx)
-                findings-before @(:findings ctx)]
-            (doseq [s scc
-                    ar (get-in fns [s :arities])]
-              (swap! (:summaries ctx) assoc (arity-key s ar)
-                     (analyze-arity ctx* s ar (get-in fns [s :loc]))))
-            (when (and recursive? (< (inc i) max-iterations) (not= before @(:summaries ctx)))
-              ;; discard this iteration's findings; the next one supersedes them
-              (reset! (:findings ctx) findings-before)
-              (recur (inc i)))))))
+            recursive? (or (> (count scc) 1) (contains? (graph (first scc)) (first scc)))
+            s0 (first scc)
+            ckey (when-not recursive?
+                   (let [sums @(:summaries ctx)]
+                     [s0 (hash [spec-fp mode (get fns s0)
+                                (into (sorted-map-by #(compare (str %1) (str %2)))
+                                      (for [c (all-calls s0)
+                                            [k v] sums :when (= c (first k))]
+                                        [k v]))])]))
+            hit (when ckey (get cache ckey))]
+        (if hit
+          (do (swap! (:summaries ctx) merge (:summaries hit))
+              (swap! (:findings ctx) into (:findings hit))
+              (swap! new-cache assoc ckey hit))
+          (let [findings-start (count @(:findings ctx))]
+            (loop [i 0]
+              (let [before @(:summaries ctx)
+                    findings-before @(:findings ctx)]
+                (doseq [s scc
+                        ar (get-in fns [s :arities])]
+                  (swap! (:summaries ctx) assoc (arity-key s ar)
+                         (analyze-arity ctx* s ar (get-in fns [s :loc]))))
+                (when (and recursive? (< (inc i) max-iterations) (not= before @(:summaries ctx)))
+                  ;; discard this iteration's findings; the next one supersedes them
+                  (reset! (:findings ctx) findings-before)
+                  (recur (inc i)))))
+            (when ckey
+              (swap! new-cache assoc ckey
+                     {:summaries (into {} (filter (fn [[k _]] (= s0 (first k)))) @(:summaries ctx))
+                      :findings (subvec @(:findings ctx) findings-start)}))))))
     {:summaries @(:summaries ctx)
-     :findings (vec (distinct (map #(dissoc % :witness-states) @(:findings ctx))))
-     :warnings (vec (distinct @(:warnings ctx)))}))
+     :findings (vec (distinct @(:findings ctx)))
+     :warnings (vec (distinct @(:warnings ctx)))
+     :cache @new-cache}))

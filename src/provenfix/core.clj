@@ -40,9 +40,9 @@
 
 (defn analyze-parsed
   "Runs the analysis over already parsed files ({file parsed})."
-  [specs parsed mode]
+  [specs parsed mode & {:keys [cache]}]
   (let [fns (apply merge (map :fns (vals parsed)))
-        result (analyze/analyze-program specs fns :mode mode)]
+        result (analyze/analyze-program specs fns :mode mode :cache (or cache {}))]
     (assoc result
            :findings (dedupe-findings (:findings result))
            :errors (vec (mapcat (fn [p] (map #(assoc % :file (:file p)) (:errors p))) (vals parsed)))
@@ -53,10 +53,50 @@
   "Analyses `paths` (files or directories). Options:
      :specs  compiled specs (see load-specs) or a user spec map
      :mode   :bugs (default) or :verify"
-  [{:keys [paths specs mode] :or {mode :bugs}}]
+  [{:keys [paths specs mode cache] :or {mode :bugs}}]
   (let [specs (compile-user-specs specs)
         parsed (into (sorted-map) (for [f (fe/source-files paths)] [f (fe/analyze-file f)]))]
-    (assoc (analyze-parsed specs parsed mode) :specs specs)))
+    (assoc (analyze-parsed specs parsed mode :cache cache) :specs specs)))
+
+(defn finding-key
+  "finding-id without the ordinal: compared as a multiset (baseline, diff)."
+  [f]
+  (pop (:id f)))
+
+(defn subtract-findings
+  "Findings left after removing one occurrence per key in `ks` (a multiset)."
+  [findings ks]
+  (first (reduce (fn [[acc budget] f]
+                   (let [k (finding-key f)]
+                     (if (pos? (get budget k 0))
+                       [acc (update budget k dec)]
+                       [(conj acc f) budget])))
+                 [[] (frequencies ks)]
+                 findings)))
+
+(def baseline-file ".provenfix/baseline.edn")
+
+(defn read-baseline [file]
+  (when (.exists (io/file file))
+    (try (:findings (read-edn file))
+         (catch Exception e (throw (ex-info (str "cannot read baseline " file ": " (.getMessage e)) {}))))))
+
+(defn write-baseline! [file findings]
+  (io/make-parents file)
+  (spit file (with-out-str
+               (println ";; accepted findings; `provenfix check` ignores one occurrence per entry")
+               (println "{:findings")
+               (println " [" (str/join "\n   " (map pr-str (sort-by pr-str (map finding-key findings)))) "]}"))))
+
+(def cache-file ".provenfix/cache.edn")
+
+(defn read-cache []
+  (try (when (.exists (io/file cache-file)) (read-edn cache-file)) (catch Exception _ nil)))
+
+(defn write-cache! [cache]
+  (try (io/make-parents cache-file)
+       (spit cache-file (binding [*print-length* nil *print-level* nil] (pr-str cache)))
+       (catch Exception _ nil)))
 
 ;; ---------------------------------------------------------------- rendering
 

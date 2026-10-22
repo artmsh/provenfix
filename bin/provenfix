@@ -5,5 +5,5 @@
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 aliases="${PROVENFIX_ALIASES:-}"
-exec clojure -Sdeps "{:aliases {:provenfix {:extra-deps {io.github.art/provenfix {:local/root \"$here\"}}}}}" \
+exec clojure -J-Dprovenfix.home="$here" -Sdeps "{:aliases {:provenfix {:extra-deps {io.github.art/provenfix {:local/root \"$here\"}}}}}" \
   -M${aliases}:provenfix -m provenfix.main "$@"

@@ -264,7 +264,9 @@
         r))))
 
 (defn residual-word [t events canon]
-  (reduce (fn [t e] (if (= t :bot) (reduced :bot) (residual t e canon))) t events))
+  (if (seq events)
+    (reduce (fn [t e] (if (= t :bot) (reduced :bot) (residual t e canon))) t events)
+    (if (empty-lang? t canon) :bot t)))
 
 (defn right-quotient
   "The set of prefixes x such that x·w ∈ t, for the word `w` (used for
