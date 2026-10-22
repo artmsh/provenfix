@@ -28,6 +28,12 @@
     java.util.zip.GZIPOutputStream/new {:handle :ret :consumes [0] :arity 1 :throws true}
     next.jdbc/get-connection      {:handle :ret :arity 1 :throws true}
     next.jdbc/prepare             {:handle :ret :arity 2 :throws true}}
+   ;; uses of a closed stream/reader are use-after-close; line-seq reads lazily
+   :use
+   {clojure.core/line-seq {:handle 0 :requires-open false :lazy true}
+    java.io.Reader/.read {:handle 0 :requires-open false}
+    java.io.BufferedReader/.readLine {:handle 0 :requires-open false}
+    java.io.InputStream/.read {:handle 0 :requires-open false}}
    :close
    {java.lang.AutoCloseable/.close {:handle 0 :requires-open false}
     ;; slurp reads to the end and closes (via with-open) whatever it was given, even when it throws

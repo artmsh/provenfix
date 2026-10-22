@@ -75,6 +75,7 @@
         cases (distribute-futures cases fut)]
     {:key k
      :args args
+     :lazy (boolean (:lazy spec))
      :pre pre*
      :cases (cond-> cases
               ;; :throws-post — what has happened when it throws (slurp closes even then)
@@ -142,6 +143,7 @@
                           h (handle-value args handle)]]
                 [k {:args args
                     :throws (:throws o)
+                    :lazy (:lazy o)
                     :pre (if requires-open [[true [:P [:ev (:open L) h]] {:rule (:not-open L)}]] [])
                     :post [[true [:ev (:use L) h]]]}])))))
 
@@ -168,9 +170,9 @@
 (defn compile-hof
   "Higher-order functions that call a function argument: {:invokes i :times t
   :arity n}. The callback receives fresh element values."
-  [k {:keys [invokes times arity pass] :or {times :many}}]
+  [k {:keys [invokes times arity pass lazy] :or {times :many}}]
   (let [args (formals (max (or arity 0) (inc invokes)))]
-    {:key k :args args :pre []
+    {:key k :args args :pre [] :lazy (boolean lazy)
      :cases [{:pi [] :ret nil :thrown? false :future []
               :trace [{:invoke invokes :args (or pass [:fresh]) :times times}]}]
      :source :primitive}))

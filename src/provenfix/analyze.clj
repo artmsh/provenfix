@@ -20,6 +20,11 @@
 
 (def ^:dynamic *max-states* 256)
 (def ^:dynamic *max-inline-depth* 4)
+(def ^:dynamic *fn-budget-ms*
+  "Wall-clock budget for one arity. Exceeding it makes the var unknown to its
+  callers (no summary) and warns, like the path cap: `diff` treats it as
+  analysis loss and the LSP cannot hang on one pathological function."
+  (or (some-> (System/getenv "PROVENFIX_FN_BUDGET_MS") Long/parseLong) 20000))
 
 ;; ---------------------------------------------------------------- context
 
@@ -100,11 +105,20 @@
             (-> o :origin :callee)
             (-> o :origin :loc :line))))
 
+(declare emit*)
+
 (defn- emit
   "Appends event [l v] at loc and subtracts it from every pending obligation.
   Undecided aliasing is assumed distinct; when identifying the values would
   violate an obligation, the assumption becomes a precondition of the current
   function ({:when v=u :req ⊥}), and in --verify mode also a latent finding."
+  [ctx st [l v] loc]
+  (if (:capture ctx)
+    ;; inside a lazy producer: the event happens when the value is realised
+    (update st :captured (fnil conj []) [l v loc])
+    (emit* ctx st [l v] loc)))
+
+(defn- emit*
   [ctx st [l v] loc]
   (let [c (canon st)
         ev {:l l :v v :loc loc}
@@ -281,8 +295,39 @@
       states))
    [st] steps))
 
+(defn- deferred-of [st vs]
+  (vec (mapcat #(get-in st [:deferred %]) (distinct (filter term? vs)))))
+
+(defn realize
+  "Emits the deferred events carried by lazy values in `vs` (DESIGN §5,
+  laziness): a non-lazy consumer forces them here."
+  [ctx st vs loc]
+  (let [vs (distinct (filter #(get-in st [:deferred %]) (filter term? vs)))]
+    (reduce (fn [st v]
+              (reduce (fn [st [l x eloc]] (if (abrupt? st) st (emit ctx st [l x] (or eloc loc))))
+                      (update st :deferred dissoc v)
+                      (get-in st [:deferred v])))
+            st vs)))
+
+(declare apply-summary*)
+
 (defn apply-summary
-  "[FR-Call]: precondition, then each post case with its future obligations."
+  "[FR-Call]: precondition, then each post case with its future obligations.
+  A :lazy summary (line-seq, map, LazySeq) does not run its events: they are
+  attached to the result, together with those of lazy arguments."
+  [ctx st summ args loc callee]
+  (if-not (:lazy summ)
+    (apply-summary* ctx st summ args loc callee)
+    (let [outer (:captured st)
+          carried (deferred-of st args)]
+      (for [st' (apply-summary* (assoc ctx :capture true) (assoc st :captured []) summ args loc callee)]
+        (if (abrupt? st')
+          (assoc st' :captured outer)
+          (let [d (into carried (:captured st'))]
+            (cond-> (assoc st' :captured outer)
+              (seq d) (assoc-in [:deferred (:val st')] d))))))))
+
+(defn- apply-summary*
   [ctx st summ args loc callee]
   (let [r (fresh ctx)
         formals (:args summ)
@@ -312,6 +357,9 @@
                                    :origin {:callee callee :loc loc}}))
              (assoc :k (if (:thrown? c) :throw :normal))
              (cond-> (:thrown? c) (assoc :throw-loc loc))
+             (cond-> (:ret-class c) (assoc-in [:types r] (:ret-class c)))
+             (cond-> (seq (:deferred c))
+               (assoc-in [:deferred r] (mapv (fn [[l v]] [l (inst m v) loc]) (:deferred c))))
              (set-val r)))))))
 
 ;; ---------------------------------------------------------------- built-in value semantics
@@ -368,10 +416,53 @@
         st' (set-val st (opaque ctx))]
     (if policy [st' (assoc st :k :throw)] [st'])))
 
+(defn- dispatch-guard
+  "For keyword-dispatched multimethods: the path constraint selecting `impl`
+  (the :default method excludes every other constant dispatch value)."
+  [ctx sym impl impls args]
+  (let [k (get-in ctx [:multis sym :dispatch-key])
+        a (first args)]
+    (when (and k (term? a) (:dispatch-const? impl))
+      (if (= :default (:dispatch impl))
+        (into [:and true] (for [i impls :when (and (:dispatch-const? i) (not= :default (:dispatch i)))
+                                :let [v (:dispatch i)] :when (pure/constant? v)]
+                            [:not= [:get a k] v]))
+        (when (pure/constant? (:dispatch impl)) [:= [:get a k] (:dispatch impl)])))))
+
+(defn- assignable? [to from]
+  (or (= to from)
+      (try (.isAssignableFrom (Class/forName to) (Class/forName from)) (catch Throwable _ false))))
+
+(defn- protocol-candidates
+  "Protocol impls that can receive `a`: when the class of `a` is known, those
+  extended to it (or a supertype); otherwise all of them. Multimethod impls
+  (no :impl-type) are returned unchanged."
+  [st impls a]
+  (let [cls (get-in st [:types a])]
+    (if (and cls (some :impl-type impls))
+      (let [exact (filter #(= cls (:impl-type %)) impls)
+            super (filter #(and (:impl-type %) (assignable? (:impl-type %) cls)) impls)]
+        (cond (seq exact) exact (seq super) super :else impls))
+      impls)))
+
+(defn- call-dispatch
+  "Protocol method or multimethod: the union (disjunction) of the triplets of
+  the implementations visible to the analysis (DESIGN §5, dynamic dispatch).
+  Nil when none has a summary, so the call stays unknown."
+  [ctx st sym args loc]
+  (let [impls (protocol-candidates st (get-in ctx [:impls sym]) (first args))
+        live (for [i impls :let [summ (lookup-summary ctx (:sym i) (count args))] :when summ] [i summ])]
+    (when (seq live)
+      (vec (for [[i summ] live
+                 st' (if-let [g (dispatch-guard ctx sym i impls args)] (assume st g) [st])
+                 out (apply-summary ctx st' summ args loc sym)]
+             out)))))
+
 (defn- call-var [ctx st sym args loc]
   (if-let [summ (lookup-summary ctx sym (count args))]
     (apply-summary ctx st summ args loc sym)
     (or (core-call ctx st sym args)
+        (call-dispatch ctx st sym args loc)
         (if-let [cl (get-in ctx [:defs sym])]
           ;; analysed var without a summary yet (same SCC, first iteration): prune
           (if (:in-scc? cl) [] (unknown-call ctx st :unknown))
@@ -398,6 +489,28 @@
             (->> (ev ctx' (assoc st :env env) (:body ar))
                  (map #(assoc % :env caller-env)))))))))
 
+(def ^:private record-basis
+  "Field keywords of a defrecord class, nil for other classes."
+  (memoize (fn [cname]
+             (try (let [c (Class/forName cname)]
+                    (when (.isAssignableFrom clojure.lang.IRecord c)
+                      (mapv keyword (.invoke (.getMethod c "getBasis" (make-array Class 0)) nil (object-array 0)))))
+                  (catch Throwable _ nil)))))
+
+(defn- lazy-target?
+  "Is the callee a lazy producer, whose arguments stay unrealised?"
+  [ctx st target args]
+  (case (:kind target)
+    :var (boolean (:lazy (lookup-summary ctx (:sym target) (count args))))
+    (:static :instance :new) (boolean (:lazy (interop-summary ctx target (count args))))
+    false))
+
+(defn- passes-through?
+  "Inline closures receive lazy values unrealised; their body forces them."
+  [st target]
+  (and (= :local (:kind target))
+       (= :fn (:kind (get-in st [:closures (get (:env st) (:name target))])))))
+
 (defn- dispatch-call [ctx st {:keys [target]} args loc]
   (case (:kind target)
     :var (call-var ctx st (:sym target) args loc)
@@ -411,6 +524,14 @@
 
       (and (= :static (:kind target)) (static-bool target args))
       [(bool-val ctx st (static-bool target args))]
+
+      ;; (new R a b ..) of a record: a map whose basis fields are the arguments
+      (and (= :new (:kind target)) (record-basis (:class target)))
+      (let [m (fresh ctx)
+            basis (record-basis (:class target))]
+        (for [pi (pure/add (:pi st) (into [:and true] (for [[f a] (map vector basis args) :when (term? a)]
+                                                        [:= [:get m f] a])))]
+          (-> st (assoc :pi pi) (assoc-in [:types m] (:class target)) (set-val m))))
 
       :else
       (if-let [summ (interop-summary ctx target (count args))]
@@ -433,7 +554,7 @@
           [[st []]] nodes))
 
 (defn- merge-key [st]
-  [(:k st) (:obls st) (:hist st) (:reqs st) (:env st) (:recur-vals st) (:loop-id st)])
+  [(:k st) (:obls st) (:hist st) (:reqs st) (:env st) (:recur-vals st) (:loop-id st) (:deferred st)])
 
 (defn- merge-states
   "Joins paths that agree on everything a finding or a later event can observe
@@ -452,7 +573,15 @@
                       :pi common
                       :val (if (= 1 (count vals)) (first vals) (fresh ctx))
                       :closures (apply merge (map :closures group))
+                      :types (apply merge (map :types group))
                       :bools (apply merge (map :bools group)))))))))
+
+(defn- mentioned?
+  "Does any pending obligation or requirement of st name value v?"
+  [st v]
+  (let [c (canon st) cv (c v)]
+    (boolean (some (fn [t] (some #(= cv (c %)) (re/values t)))
+                   (concat (map :f (:obls st)) (map :req (:reqs st)))))))
 
 (defn- cap [ctx states]
   (if (> (count states) *max-states*)
@@ -486,6 +615,8 @@
   the branch decisions taken (:decisions) and where it started throwing
   (:throw-loc); repair uses these to place patches on the right path."
   [ctx st n]
+  (when-let [d (:deadline ctx)]
+    (when (> (System/nanoTime) d) (throw (ex-info "budget" {::budget true}))))
   (if (abrupt? st)
     [st]
     (let [out (ev* ctx st n)
@@ -526,9 +657,17 @@
        :if (mapcat (fn [s]
                      (if (abrupt? s) [s]
                          (let [f (test-formula s (:val s))
-                               dec (fn [s b] (update s :decisions (fnil conj []) {:loc (:loc n) :branch b}))]
+                               dec (fn [s b] (update s :decisions (fnil conj []) {:loc (:loc n) :branch b}))
+                               else-sts (assume s [:not f])
+                               ;; falsy = nil ∨ false splits every else branch in two; a chain of
+                               ;; n such tests would run its tail 2^n times. Keep the split only
+                               ;; when the tested value is one an obligation or requirement is about.
+                               else-sts (if (and (next else-sts) (= :truthy (first f))
+                                                 (not (mentioned? s (second f))))
+                                          (merge-states ctx else-sts)
+                                          else-sts)]
                            (concat (mapcat #(ev ctx (dec % :then) (:then n)) (assume s f))
-                                   (mapcat #(ev ctx (dec % :else) (:else n)) (assume s [:not f]))))))
+                                   (mapcat #(ev ctx (dec % :else) (:else n)) else-sts)))))
                    (ev ctx st (:test n)))
        :choice (mapcat (fn [s] (if (abrupt? s) [s] (mapcat #(ev ctx s %) (:branches n))))
                        (ev ctx st (:test n)))
@@ -541,9 +680,14 @@
                                            (for [[k v] (partition 2 vs)
                                                  :when (and (keyword? k) (term? v))]
                                              [:= [:get m k] v]))))]
-                (if (abrupt? s') s' (set-val s' m))))
-       :coll (for [[s _] (ev-seq ctx st (:items n))]
-               (if (abrupt? s) s (set-val s (fresh ctx))))
+                (if (abrupt? s') s'
+                    (let [d (deferred-of s' vs)]
+                      (cond-> (-> s' (assoc-in [:types m] "clojure.lang.PersistentArrayMap") (set-val m))
+                        (seq d) (assoc-in [:deferred m] d))))))
+       :coll (for [[s vs] (ev-seq ctx st (:items n))]
+               (if (abrupt? s) s
+                   (let [v (fresh ctx) d (deferred-of s vs)]
+                     (cond-> (set-val s v) (seq d) (assoc-in [:deferred v] d)))))
        :fn (let [f (fresh ctx)]
              [(-> st (assoc-in [:closures f] {:kind :fn :arities (:arities n) :env (:env st) :self (:self n)})
                   (set-val f))])
@@ -553,7 +697,10 @@
                          (cond
                            (abrupt? s) [s]
                            (= :expr (:kind t)) (call-closure ctx s (first vs) (vec (rest vs)) (:loc n))
-                           :else (dispatch-call ctx s n vs (:loc n))))
+                           :else (let [s (if (or (lazy-target? ctx s t vs) (passes-through? s t))
+                                           s
+                                           (realize ctx s vs (:loc n)))]
+                                   (if (abrupt? s) [s] (dispatch-call ctx s n vs (:loc n))))))
                        (ev-seq ctx st nodes)))
        :throw (for [s (ev ctx st (:ex n))] (if (abrupt? s) s (assoc s :k :throw :throw-loc (:loc n))))
        :try (let [body (ev ctx st (:body n))
@@ -605,6 +752,17 @@
   (let [keep? (conj (set params) 'ret)
         pre-keep? (set params)
         expressible? (fn [v] (or (pure/constant? v) (keep? (pure/root v))))
+        ;; a lazy return value: events over params/ret travel to the caller in the
+        ;; summary; events over locals happen after this body ended (after
+        ;; with-open's close) — scenario A.7
+        states (for [st states]
+                 (let [d (get-in st [:deferred (:val st)])]
+                   (if (and (seq d) (= :normal (:k st)))
+                     (let [c (canon st)]
+                       (if (every? (fn [[_ v _]] (let [cv (c v)] (or (pure/constant? cv) (pre-keep? (pure/root cv))))) d)
+                         (assoc st ::ret-deferred d)
+                         (realize ctx st [(:val st)] (:exit-loc ctx))))
+                     st)))
         cases
         (for [st states
               :when (not= :recur (:k st))
@@ -648,11 +806,15 @@
                                      :let [cv (c v)]
                                      :when (and (not (pure/constant? cv)) (expressible? cv))]
                                  (if (= ::consume l) [:consume cv] [l cv])))]]
-          {:pi (canonical (pure/project pi keep?))
-           :trace trace
-           :ret nil
-           :thrown? (= :throw (:k st))
-           :future (canonical futures)})
+          (cond-> {:pi (canonical (pure/project pi keep?))
+                   :trace trace
+                   :ret nil
+                   :thrown? (= :throw (:k st))
+                   :future (canonical futures)}
+            (and (= :normal (:k st)) (get-in st [:types (:val st)]))
+            (assoc :ret-class (get-in st [:types (:val st)]))
+            (::ret-deferred st)
+            (assoc :deferred (mapv (fn [[l v _]] [l (co v)]) (::ret-deferred st)))))
         pres (for [st states
                    r (:reqs st)
                    :let [c (pure/canon-fn (:pi st) (rank-fn params))
@@ -671,7 +833,8 @@
 (defn analyze-arity
   "Analyses one arity of var `sym`; returns its summary. Findings go to ctx."
   [ctx sym {:keys [params body] :as ar} loc]
-  (let [ctx (assoc ctx :fn sym :exit-loc loc)
+  (let [ctx (assoc ctx :fn sym :exit-loc loc
+                   :deadline (+ (System/nanoTime) (* 1000000 *fn-budget-ms*)))
         st0 {:pi [] :hist [] :obls [] :k :normal :val nil
              :env (zipmap params params) :closures {} :bools {} :reqs []}
         states (ev ctx st0 body)
@@ -723,13 +886,18 @@
   :cache maps [var hash] -> {:summaries :findings :warnings} for non-recursive vars; the
   hash covers the var's IR (with locations), its callees' summaries, the specs
   and the mode, so a hit is exactly what re-analysis would produce."
-  [specs fns & {:keys [max-iterations mode cache] :or {max-iterations 4 mode :bugs cache {}}}]
-  (let [ctx (make-ctx specs mode)
-        fns (into {} (remove (fn [[s _]] (get-in specs [:fns s]))) fns)
+  [specs fns & {:keys [max-iterations mode cache multis] :or {max-iterations 4 mode :bugs cache {}}}]
+  (let [fns (into {} (remove (fn [[s _]] (get-in specs [:fns s]))) fns)
+        impls (reduce (fn [m [s e]] (if-let [t (:impl-of e)] (update m t (fnil conj []) (assoc (select-keys e [:dispatch :dispatch-const? :impl-type]) :sym s)) m))
+                      {} (sort-by (comp str key) fns))
+        ctx (assoc (make-ctx specs mode) :impls impls :multis (or multis {}))
+        ;; a call to a dispatching var depends on every implementation: SCC order and cache keys
+        calls (fn [arities] (let [cs (calls-in arities)] (into cs (mapcat #(map :sym (get impls %))) cs)))
         graph (into {} (for [[s {:keys [arities]}] fns]
-                         [s (into #{} (filter fns) (calls-in arities))]))
-        all-calls (into {} (for [[s {:keys [arities]}] fns] [s (calls-in arities)]))
+                         [s (into #{} (filter fns) (calls arities))]))
+        all-calls (into {} (for [[s {:keys [arities]}] fns] [s (calls arities)]))
         spec-fp (hash specs)
+        trace? (some? (System/getenv "PROVENFIX_TRACE"))
         new-cache (atom {})]
     (doseq [scc (sccs graph)]
       (let [in-scc (set scc)
@@ -738,7 +906,7 @@
             s0 (first scc)
             ckey (when-not recursive?
                    (let [sums @(:summaries ctx)]
-                     [s0 (hash [spec-fp mode (get fns s0)
+                     [s0 (hash [spec-fp mode (get fns s0) (select-keys (:multis ctx) (all-calls s0))
                                 (into (sorted-map-by #(compare (str %1) (str %2)))
                                       (for [c (all-calls s0)
                                             [k v] sums :when (= c (first k))]
@@ -756,8 +924,26 @@
                     findings-before @(:findings ctx)]
                 (doseq [s scc
                         ar (get-in fns [s :arities])]
-                  (swap! (:summaries ctx) assoc (arity-key s ar)
-                         (analyze-arity ctx* s ar (get-in fns [s :loc]))))
+                  (let [t0 (System/nanoTime)
+                        n-findings (count @(:findings ctx))
+                        summ (try (analyze-arity ctx* s ar (get-in fns [s :loc]))
+                                  (catch StackOverflowError _
+                                    (swap! (:findings ctx) #(subvec % 0 n-findings))
+                                    (swap! (:warnings ctx) conj {:fn s :msg "analysis stack overflow; treated as unknown"})
+                                    nil)
+                                  (catch clojure.lang.ExceptionInfo e
+                                    (if (::budget (ex-data e))
+                                      (do (swap! (:findings ctx) #(subvec % 0 n-findings))
+                                          (swap! (:warnings ctx) conj
+                                                 {:fn s :msg (str "time budget " *fn-budget-ms* " ms exceeded; treated as unknown")})
+                                          nil)
+                                      (throw e))))]
+                    (when trace?
+                      (binding [*out* *err*]
+                        (println "provenfix:" s (count (:params ar)) (quot (- (System/nanoTime) t0) 1000000) "ms")))
+                    (if summ
+                      (swap! (:summaries ctx) assoc (arity-key s ar) summ)
+                      (swap! (:summaries ctx) dissoc (arity-key s ar)))))
                 (when (and recursive? (< (inc i) max-iterations) (not= before @(:summaries ctx)))
                   ;; discard this iteration's findings; the next one supersedes them
                   (reset! (:findings ctx) findings-before)

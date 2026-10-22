@@ -1,19 +1,23 @@
 ;; Built-in semantics for clojure.core higher-order functions and escape sinks.
 ;; HOFs run their callback zero or one time (the paper's single loop unfolding).
+;; :lazy ones (map, filter, LazySeq ...) attach the callback's events to the
+;; result; they happen where the sequence is realised (analyze/realize).
 {:hofs
  {clojure.core/run!    {:invokes 0 :times :many :arity 2}
   clojure.core/mapv    {:invokes 0 :times :many :arity 2}
   clojure.core/filterv {:invokes 0 :times :many :arity 2}
-  clojure.core/map     {:invokes 0 :times :many :arity 2}
-  clojure.core/keep    {:invokes 0 :times :many :arity 2}
-  clojure.core/filter  {:invokes 0 :times :many :arity 2}
-  clojure.core/remove  {:invokes 0 :times :many :arity 2}
-  clojure.core/mapcat  {:invokes 0 :times :many :arity 2}
+  clojure.core/map     {:invokes 0 :times :many :arity 2 :lazy true}
+  clojure.core/keep    {:invokes 0 :times :many :arity 2 :lazy true}
+  clojure.core/filter  {:invokes 0 :times :many :arity 2 :lazy true}
+  clojure.core/remove  {:invokes 0 :times :many :arity 2 :lazy true}
+  clojure.core/mapcat  {:invokes 0 :times :many :arity 2 :lazy true}
   clojure.core/reduce  {:invokes 0 :times :many :arity 2 :pass [:fresh :fresh]}
   clojure.core/reduce-kv {:invokes 0 :times :many :arity 3 :pass [:fresh :fresh :fresh]}
   clojure.core/some    {:invokes 0 :times :many :arity 2}
   clojure.core/every?  {:invokes 0 :times :many :arity 2}
-  clojure.core/apply   {:invokes 0 :times :once :arity 2}}
+  clojure.core/apply   {:invokes 0 :times :once :arity 2}
+  ;; (lazy-seq body) / for: the thunk runs when the sequence is realised
+  clojure.lang.LazySeq/new {:invokes 0 :times :once :arity 1 :pass [] :lazy true}}
  :escapes
  {clojure.core/reset!       #{1}
   clojure.core/swap!        #{2 3 4 5}

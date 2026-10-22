@@ -24,7 +24,7 @@
   (let [{:keys [findings errors]} (run-corpus)
         actual (reduce (fn [m f] (update m (:fn f) (fnil conj #{}) [(:rule f) (:kind f) (:path-kind f)]))
                        {} findings)
-        expected (expectations '[corpus.lifecycle corpus.wrappers corpus.paper])]
+        expected (expectations '[corpus.lifecycle corpus.wrappers corpus.paper corpus.dispatch corpus.lazy])]
     (is (empty? errors))
     (doseq [[sym exp] (sort-by key expected)]
       (testing (str sym)

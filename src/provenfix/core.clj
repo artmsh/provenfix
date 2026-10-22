@@ -44,7 +44,8 @@
   "Runs the analysis over already parsed files ({file parsed})."
   [specs parsed mode & {:keys [cache]}]
   (let [fns (apply merge (map :fns (vals parsed)))
-        result (analyze/analyze-program specs fns :mode mode :cache (or cache {}))]
+        result (analyze/analyze-program specs fns :mode mode :cache (or cache {})
+                                        :multis (apply merge (map :multis (vals parsed))))]
     (assoc result
            :findings (dedupe-findings (:findings result))
            :errors (vec (mapcat (fn [p] (map #(assoc % :file (:file p)) (:errors p))) (vals parsed)))

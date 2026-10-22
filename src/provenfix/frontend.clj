@@ -118,7 +118,10 @@
   "Reads all forms of source text with positions, in namespace `ns-sym`."
   [text label ns-sym]
   (binding [*ns* (the-ns ns-sym)
-            reader/*read-eval* false]
+            reader/*read-eval* false
+            ;; the project's data_readers.clj tags (#json ...) as the compiler sees them
+            reader/*data-readers* (merge reader/*data-readers* *data-readers*)
+            reader/*default-data-reader-fn* (or reader/*default-data-reader-fn* *default-data-reader-fn*)]
     (let [rdr (rt/indexing-push-back-reader (rt/string-push-back-reader text) 1 label)]
       (loop [acc []]
         (let [form (reader/read {:eof ::eof :read-cond :allow :features #{:clj}} rdr)]
@@ -153,6 +156,107 @@
                         [x (symbol (str prefix "g" (ordinal n) suffix))]))]
     (if (seq smap) (walk/postwalk-replace smap entry) entry)))
 
+(def ^:private safe-name-re #"[^A-Za-z0-9.*+!?<>=_:'-]")
+
+(defn- impl-sym
+  "Deterministic, EDN-readable name for an implementation body:
+  ns/mm$:dispatch for defmethod, ns/method$Type for protocol impls."
+  [target tag]
+  (symbol (namespace target)
+          (str (name target) "$" (str/replace (str tag) safe-name-re "_"))))
+
+(defn- protocol-of-interface
+  "The protocol var whose generated interface is the class named `iface`."
+  [iface]
+  (let [i (.lastIndexOf ^String iface ".")
+        pkg (when (pos? i) (subs iface 0 i))
+        simple (subs iface (inc i))]
+    (some (fn [ns]
+            (when (= pkg (munge (str (ns-name ns))))
+              (when-let [v (ns-resolve ns (symbol simple))]
+                (when (and (var? v) (map? @v) (:on-interface @v)) v))))
+          (all-ns))))
+
+(defn- fn-entry [fn-node file extra]
+  (merge {:arities (mapv #(lower-fn-method % file) (:methods fn-node))
+          :loc (loc-of fn-node file)}
+         extra))
+
+(defn- method-entry
+  "A deftype/defrecord inline method as a fn of [this & params]; fields are
+  bound to (:field this), which is what a record's constructor makes them."
+  [m fields file extra]
+  (let [this (-> m :this :name)
+        loc (loc-of m file)
+        body (lower (:body m) file)]
+    (merge {:arities [{:params (into [this] (map :name (:params m)))
+                       :variadic? false
+                       :loop-id (:loop-id m)
+                       :body (if (seq fields)
+                               {:op :let :loc loc
+                                :bindings (vec (for [f fields]
+                                                 [(:name f) {:op :get :loc loc :key (keyword (name (:form f)))
+                                                             :target {:op :local :name this :loc loc}}]))
+                                :body body}
+                               body)}]
+            :loc loc}
+           extra)))
+
+(defn- unwrap [n] (if (= :with-meta (:op n)) (:expr n) n))
+
+(defn- implementations
+  "Bodies reachable through dispatch rather than a var: defmethod, extend
+  (extend-protocol/extend-type) and deftype/defrecord inline protocol methods.
+  Returns {impl-sym entry}; each entry names the var it implements (:impl-of)."
+  [ast file]
+  (letfn [(walk [n]
+            (case (:op n)
+              (:do) (mapcat walk (conj (vec (:statements n)) (:ret n)))
+              (:let :letfn) (concat (mapcat (comp walk :init) (:bindings n)) (walk (:body n)))
+              :instance-call
+              (let [mm (some-> n :instance :var symbol)
+                    [dv f] (:args n)
+                    f (some-> f unwrap)]
+                (when (and mm (= 'addMethod (:method n)) (= :fn (:op f)))
+                  (let [dispatch (when (#{:const :quote} (:op dv))
+                                   (if (= :quote (:op dv)) (-> dv :expr :val) (:val dv)))]
+                    [[(impl-sym mm (pr-str dispatch))
+                      (fn-entry f file {:impl-of mm :dispatch dispatch
+                                        :dispatch-const? (#{:const :quote} (:op dv))})]])))
+              :invoke
+              (let [[t proto m] (:args n)]
+                (when (and (= 'clojure.core/extend (some-> n :fn :var symbol))
+                           (= :var (:op proto)) (= :map (:op m)))
+                  (let [tname (or (some-> t :val class-name) "nil")
+                        pns (namespace (symbol (:var proto)))]
+                    (for [[k f] (map vector (:keys m) (:vals m))
+                          :let [f (unwrap f)]
+                          :when (and (= :fn (:op f)) (keyword? (:val k)))
+                          :let [method (symbol pns (name (:val k)))]]
+                      [(impl-sym method tname) (fn-entry f file {:impl-of method :impl-type tname})]))))
+              :deftype
+              (let [tname (class-name (:class-name n))]
+                (for [iface (:interfaces n)
+                      :let [pv (protocol-of-interface (class-name iface))]
+                      :when pv
+                      :let [methods (set (map name (keys (:method-map @pv))))
+                            pns (namespace (symbol pv))]
+                      m (:methods n)
+                      :when (methods (name (:name m)))
+                      :let [method (symbol pns (name (:name m)))]]
+                  [(impl-sym method (or tname (str (:name n)))) (method-entry m (remove #(str/starts-with? (name (:form %)) "__") (:fields n)) file {:impl-of method :impl-type tname})]))
+              nil))]
+    (into {} (walk ast))))
+
+(defn- multi-dispatch
+  "Keyword dispatch of a defmulti form, used to prune impossible methods."
+  [form ns-sym]
+  (when (and (seq? form) (= 'defmulti (first form)))
+    (let [[_ nm & more] form
+          more (drop-while #(or (string? %) (map? %)) more)
+          d (first more)]
+      (when (keyword? d) [(symbol (str ns-sym) (str nm)) {:dispatch-key d}]))))
+
 (defn analyze-source
   "Analyses source `text` as the contents of `file` in the already loaded
   namespace `ns-sym` (no evaluation). Used for patched candidates."
@@ -167,7 +271,14 @@
              (let [ast (ana/analyze form (ana/empty-env))
                    defs (if (def-node? ast) [ast]
                             (filter def-node? (when (= :do (:op ast))
-                                                (conj (vec (:statements ast)) (:ret ast)))))]
+                                                (conj (vec (:statements ast)) (:ret ast)))))
+                   acc (reduce (fn [acc [k e]]
+                                 ;; same target and tag twice (non-constant dispatch): number them
+                                 (let [k (first (remove #(contains? (:fns acc) %)
+                                                        (cons k (map #(symbol (namespace k) (str (name k) "$" %)) (range 2 1000)))))]
+                                   (assoc-in acc [:fns k] (normalise-gensyms e text))))
+                               acc (implementations ast file))
+                   acc (if-let [[mm info] (multi-dispatch form ns-sym)] (assoc-in acc [:multis mm] info) acc)]
                (reduce (fn [acc d]
                          (if-let [f (fn-init d)]
                            (assoc-in acc [:fns (symbol (str ns-sym) (str (:name d)))]
@@ -183,7 +294,7 @@
                          ;; the var whose analysis was lost, when the form names one
                          (and (seq? form) (symbol? (second form)))
                          (assoc :var (symbol (str ns-sym) (name (second form))))))))))
-       {:ns ns-sym :file file :fns {} :errors []}
+       {:ns ns-sym :file file :fns {} :multis {} :errors []}
        forms))))
 
 (defn analyze-file
@@ -192,6 +303,8 @@
   [file]
   (let [file (str file)
         ns-sym (file-ns file)]
+    (if-not ns-sym
+      {:ns nil :file file :fns {} :errors [{:form "(no ns form)" :msg "not a namespace; not analysed"}]}
     (try (require ns-sym)
          (analyze-source file (slurp file) ns-sym)
          (catch Throwable t
@@ -199,7 +312,7 @@
            {:ns ns-sym :file file :fns {}
             :errors [{:form (pr-str (list 'ns ns-sym))
                       :msg (str "load failed: " (.getMessage t)
-                                (some->> (.getCause t) .getMessage (str " — ")))}]}))))
+                                (some->> (.getCause t) .getMessage (str " — ")))}]})))))
 
 (defn source-files
   "Clojure source files under the given paths (files or directories)."
@@ -207,5 +320,7 @@
   (->> paths
        (mapcat #(file-seq (io/file %)))
        (filter #(re-find #"\.clj[c]?$" (.getName ^java.io.File %)))
+       ;; reader-tag maps, not namespaces
+       (remove #(re-find #"^data_readers\.cljc?$" (.getName ^java.io.File %)))
        (map str)
        sort))
