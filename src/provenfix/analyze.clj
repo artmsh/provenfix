@@ -21,11 +21,18 @@
 
 (def ^:dynamic *max-states* 256)
 (def ^:dynamic *max-inline-depth* 4)
+(def ^:dynamic *fn-budget-steps*
+  "Work budget for one arity, in evaluation steps (one per state per IR node).
+  Exceeding it makes the var unknown to its callers (no summary) and warns,
+  like the path cap: `diff` treats it as analysis loss. Counted in steps, not
+  time, so the same code gets the same verdict on a busy CI runner."
+  (or (some-> (System/getenv "PROVENFIX_FN_BUDGET_STEPS") Long/parseLong) 1000000))
+
 (def ^:dynamic *fn-budget-ms*
-  "Wall-clock budget for one arity. Exceeding it makes the var unknown to its
-  callers (no summary) and warns, like the path cap: `diff` treats it as
-  analysis loss and the LSP cannot hang on one pathological function."
-  (or (some-> (System/getenv "PROVENFIX_FN_BUDGET_MS") Long/parseLong) 20000))
+  "Wall-clock backstop for one arity, against a step that never returns
+  (solver blowup); far above what the step budget allows on normal hardware.
+  Hitting it is nondeterministic and says so in the warning."
+  (or (some-> (System/getenv "PROVENFIX_FN_BUDGET_MS") Long/parseLong) 600000))
 
 ;; ---------------------------------------------------------------- context
 
@@ -108,14 +115,24 @@
 
 (declare emit*)
 
+(defn- born-after?
+  "Is v (rooted at) a fresh or opaque value numbered after counter value n?"
+  [n v]
+  (let [r (pure/root v)]
+    (boolean (and (symbol? r)
+                  (when-let [[_ k] (re-matches #"%\??(\d+)" (name r))]
+                    (> (Long/parseLong k) n))))))
+
 (defn- emit
   "Appends event [l v] at loc and subtracts it from every pending obligation.
   Undecided aliasing is assumed distinct; when identifying the values would
   violate an obligation, the assumption becomes a precondition of the current
   function ({:when v=u :req ⊥}), and in --verify mode also a latent finding."
   [ctx st [l v] loc]
-  (if (:capture ctx)
-    ;; inside a lazy producer: the event happens when the value is realised
+  (if (and (:capture ctx) (not (born-after? (:capture ctx) v)))
+    ;; inside a lazy producer: an event on a value from outside happens when the
+    ;; value is realised; a handle created by the producer itself lives entirely
+    ;; inside it, so its events keep their order with its own obligations
     (update st :captured (fnil conj []) [l v loc])
     (emit* ctx st [l v] loc)))
 
@@ -176,7 +193,13 @@
         cv (c v)]
     (-> st
         (update :hist conj {:l ::consume :v v :loc loc})
-        (update :obls (fn [os] (filterv (fn [o] (not-any? #(= cv (c %)) (re/values (:f o)))) os))))))
+        ;; owning a map owns its fields: (reset! a {:connection c}) hands c over too
+        (update :obls (fn [os]
+                        (let [fields (into #{} (comp (filter #(and (pure/path? %) (= cv (c (second %)))))
+                                                     (map c))
+                                           (tree-seq coll? seq (:pi st)))
+                              owned? (fn [x] (or (= cv x) (= cv (pure/root x)) (contains? fields x)))]
+                          (filterv (fn [o] (not-any? #(owned? (c %)) (re/values (:f o)))) os)))))))
 
 ;; ---------------------------------------------------------------- pure helpers
 
@@ -350,7 +373,7 @@
     (apply-summary* ctx st summ args loc callee)
     (let [outer (:captured st)
           carried (deferred-of st args)]
-      (for [st' (apply-summary* (assoc ctx :capture true) (assoc st :captured []) summ args loc callee)]
+      (for [st' (apply-summary* (assoc ctx :capture @(:counter ctx)) (assoc st :captured []) summ args loc callee)]
         (if (abrupt? st')
           (assoc st' :captured outer)
           (let [d (into carried (:captured st'))]
@@ -467,11 +490,10 @@
                                  (let [c (fresh ctx)]
                                    (for [pi (pure/add (:pi st) [:and [:= (elem c) (elem a)] [:= [:get c empty-key] false]])]
                                      (-> st (assoc :pi pi) (set-val c)))))
+      ;; the rest of a traversal has its own representative: a loop's second
+      ;; unfolding must not replay events on the first element
       (clojure.core/next clojure.core/rest clojure.core/chunk-rest)
-      (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
-        (let [s (fresh ctx)]
-          (for [pi (pure/add (:pi st) [:= (elem s) (elem a)])]
-            (-> st (assoc :pi pi) (set-val s)))))
+      (when (= 1 (count args)) [(set-val st (fresh ctx))])
       nil)))
 
 ;; ---------------------------------------------------------------- calls
@@ -688,8 +710,11 @@
   the branch decisions taken (:decisions) and where it started throwing
   (:throw-loc); repair uses these to place patches on the right path."
   [ctx st n]
-  (when-let [d (:deadline ctx)]
-    (when (> (System/nanoTime) d) (throw (ex-info "budget" {::budget true}))))
+  (when-let [steps (:steps ctx)]
+    (when (> (vswap! steps inc) *fn-budget-steps*)
+      (throw (ex-info "budget" {::budget (str "work budget " *fn-budget-steps* " steps exceeded")})))
+    (when (> (System/nanoTime) (:deadline ctx))
+      (throw (ex-info "budget" {::budget (str "wall-clock backstop " *fn-budget-ms* " ms exceeded (machine-dependent)")}))))
   (if (abrupt? st)
     [st]
     (let [out (ev* ctx st n)
@@ -907,6 +932,7 @@
   "Analyses one arity of var `sym`; returns its summary. Findings go to ctx."
   [ctx sym {:keys [params body] :as ar} loc]
   (let [ctx (assoc ctx :fn sym :exit-loc loc
+                   :steps (or (::steps ctx) (volatile! 0))
                    :deadline (+ (System/nanoTime) (* 1000000 *fn-budget-ms*)))
         st0 {:pi [] :hist [] :obls [] :k :normal :val nil
              :env (zipmap params params) :closures {} :bools {} :reqs []}
@@ -1005,7 +1031,8 @@
                         ar (get-in fns [s :arities])]
                   (let [t0 (System/nanoTime)
                         n-findings (count @(:findings ctx))
-                        summ (try (analyze-arity ctx* s ar (get-in fns [s :loc]))
+                        steps (volatile! 0)
+                        summ (try (analyze-arity (assoc ctx* ::steps steps) s ar (get-in fns [s :loc]))
                                   (catch StackOverflowError _
                                     (swap! (:findings ctx) #(subvec % 0 n-findings))
                                     (swap! (:warnings ctx) conj {:fn s :msg "analysis stack overflow; treated as unknown"})
@@ -1014,12 +1041,12 @@
                                     (if (::budget (ex-data e))
                                       (do (swap! (:findings ctx) #(subvec % 0 n-findings))
                                           (swap! (:warnings ctx) conj
-                                                 {:fn s :msg (str "time budget " *fn-budget-ms* " ms exceeded; treated as unknown")})
+                                                 {:fn s :msg (str (::budget (ex-data e)) "; treated as unknown")})
                                           nil)
                                       (throw e))))]
                     (when trace?
                       (binding [*out* *err*]
-                        (println "provenfix:" s (count (:params ar)) (quot (- (System/nanoTime) t0) 1000000) "ms")))
+                        (println "provenfix:" s (count (:params ar)) (quot (- (System/nanoTime) t0) 1000000) "ms" @steps "steps")))
                     (if summ
                       (swap! (:summaries ctx) assoc (arity-key s ar) summ)
                       (swap! (:summaries ctx) dissoc (arity-key s ar)))))

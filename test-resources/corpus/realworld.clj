@@ -31,3 +31,36 @@
   wrapper-closed [f]
   (with-open [s (open-stream f)]
     (.read s)))
+
+;; ---- false-positive shapes from the open-source run
+
+(defn ^{:provenfix/expect #{}}
+  closed-twice
+  "slurp closes, then with-open closes again: Closeable.close is idempotent."
+  [f]
+  (with-open [r (io/reader f)]
+    (slurp r)))
+
+(defn ^{:provenfix/expect #{}}
+  stored-in-map
+  "Handing over a map hands over its fields."
+  [a f]
+  (reset! a {:stream (io/input-stream f)}))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :throw]}}
+  read-then-close-each
+  "A loop's second unfolding sees a different element (no use-after-close);
+  a throwing .read still skips the close."
+  [fs]
+  (doseq [r (mapv io/reader fs)]
+    (.read r)
+    (.close r)))
+
+(defn ^{:provenfix/expect #{}}
+  written-lazily
+  "Handles created inside a lazy body live and die there."
+  [fs]
+  (doall
+   (for [f fs]
+     (with-open [w (java.io.BufferedWriter. (java.io.FileWriter. ^String f))]
+       (.write w "x")))))

@@ -101,13 +101,16 @@
 
 (defn compile-lifecycle
   "Lifecycle shorthand -> {fn-key core-spec}."
-  [lc {:keys [open close use on-throw reopen?] :or {on-throw :must-close}}]
+  [lc {:keys [open close use on-throw reopen? idempotent-close?] :or {on-throw :must-close}}]
   (let [L (lifecycle-labels lc)
         on-throw* (if (= on-throw :ignore) :ignore :must)
-        after-close (if reopen?
+        after-close (cond
+                      ;; java.io.Closeable: closing again has no effect
+                      idempotent-close? [:G [:not (:use L) 'h]]
+                      reopen?
                       [:alt [:G [:and [:not (:use L) 'h] [:not (:close L) 'h]]]
                             [:U [:and [:not (:use L) 'h] [:not (:close L) 'h]] [:ev (:open L) 'h]]]
-                      [:G [:not-any 'h]])
+                      :else [:G [:not-any 'h]])
         spec-of (fn [opts n]
                   (let [args (or (:args opts) (formals (max n (or (:arity opts) 0))))]
                     args))

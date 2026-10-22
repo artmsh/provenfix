@@ -7,7 +7,9 @@
 ;; Wrappers that close what they wrap take ownership with :consumes.
 {:lifecycles
  {:java/closeable
-  {:open
+  {;; Closeable.close: "if the stream is already closed then invoking this method has no effect"
+   :idempotent-close? true
+   :open
    {clojure.java.io/reader        {:handle :ret :consumes [0] :throws true}
     clojure.java.io/writer        {:handle :ret :consumes [0] :throws true}
     clojure.java.io/input-stream  {:handle :ret :consumes [0] :throws true}
