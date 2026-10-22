@@ -2,7 +2,10 @@
   "M6 laziness (scenario A.7): a lazy sequence's reads happen where it is
   realised, not where it is built. Returned unrealised from with-open, they
   happen after the close."
-  (:require [clojure.java.io :as io]))
+  (:require [clojure.data.xml :as dxml]
+            [clojure.java.io :as io]
+            [clojure.xml :as xml]
+            [clojure.zip :as zip]))
 
 (defn ^{:provenfix/expect #{[:java.closeable/use-after-close :violation :normal]}}
   lines-escape [f]
@@ -56,3 +59,17 @@
   [f]
   (let [ls (with-open [r (io/reader f)] (line-seq r))]
     (count ls)))
+
+(defn ^{:provenfix/expect #{[:java.closeable/use-after-close :violation :normal]}}
+  xml-tree-escape
+  "clojure.data.xml/parse is lazy and a zipper does not force it."
+  [f]
+  (with-open [r (io/reader f)]
+    (zip/xml-zip (dxml/parse r))))
+
+(defn ^{:provenfix/expect #{}}
+  xml-tree-eager
+  "clojure.xml/parse reads the whole document."
+  [f]
+  (with-open [r (io/reader f)]
+    (zip/xml-zip (xml/parse (org.xml.sax.InputSource. r)))))

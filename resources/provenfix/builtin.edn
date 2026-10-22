@@ -19,6 +19,12 @@
   clojure.core/apply   {:invokes 0 :times :once :arity 2}
   ;; (lazy-seq body) / for: the thunk runs when the sequence is realised
   clojure.lang.LazySeq/new {:invokes 0 :times :once :arity 1 :pass [] :lazy true}}
+ ;; functions whose result holds a lazy argument unrealised (a zipper over a
+ ;; lazily parsed tree reads the source as it is walked)
+ :specs
+ {clojure.zip/xml-zip    {:arity 1 :lazy true}
+  clojure.zip/seq-zip    {:arity 1 :lazy true}
+  clojure.zip/vector-zip {:arity 1 :lazy true}}
  :escapes
  {clojure.core/reset!       #{1}
   clojure.core/swap!        #{2 3 4 5}

@@ -249,7 +249,7 @@
           ;; find-last-by-pos at column 1 may land on whitespace between forms
           top (when top (if (#{:whitespace :newline :comment} (z/tag top)) (z/right top) top))]
       (if (and top (= :list (z/tag top)))
-        (z/root-string (z/replace top (p/parse-string (cljfmt/reformat-string (z/string top)))))
+        (z/root-string (z/replace top (p/parse-string (cljfmt/reformat-string (z/string top) {:indent-line-comments? true}))))
         text))
     (catch Exception _ text)))
 
@@ -271,6 +271,19 @@
 
 (defn- top-form [l]
   (loop [l l] (if (or (nil? (z/up l)) (= :forms (z/tag (z/up l)))) l (recur (z/up l)))))
+
+(defn- children-with-comments
+  "Child nodes of a list, comments included (z/right skips them)."
+  [l]
+  (->> (iterate z/right* (z/down* l))
+       (take-while some?)
+       (remove #(#{:whitespace :newline :comma} (z/tag %)))))
+
+(defn- join-lines
+  "Forms one per line; a trailing comment must not swallow the closing paren."
+  [nodes]
+  (let [strs (map #(str/trimr (z/string %)) nodes)]
+    (str (str/join "\n" strs) (when (= :comment (z/tag (last nodes))) "\n"))))
 
 (defn- thread-step
   "Applies one threading step to h as -> / ->> would."
@@ -305,17 +318,20 @@
               idx (count (take-while #(not= (z/position %) (z/position open)) kids))]
           (cond
             (#{"->" "->>"} hd)
-            (let [before (subvec kids 1 (inc idx))
-                  after (subvec kids (inc idx))]
-              (when (and (seq after) (not (constructor? (peek after))))
+            (let [all (vec (children-with-comments up))
+                  oi (count (take-while #(not= (z/position %) (z/position open)) all))
+                  before (subvec all 1 (inc oi))
+                  after (subvec all (inc oi))
+                  after-forms (remove #(= :comment (z/tag %)) after)]
+              (when (and (seq after-forms) (not (constructor? (last after-forms))))
                 (z/root-string
                  (z/replace up (p/parse-string
                                 (bind (if (= 1 (count before))
                                         (z/string (first before))
-                                        (str "(" hd " " (str/join "\n" (map z/string before)) ")"))
+                                        (str "(" hd " " (join-lines before) ")"))
                                       (if (= 1 (count after))
                                         (thread-step hd h (first after))
-                                        (str "(" hd " " h "\n" (str/join "\n" (map z/string after)) ")"))))))))
+                                        (str "(" hd " " h "\n" (join-lines after) ")"))))))))
 
             (and (pos? idx) (not (#{"let" "loop" "binding" "with-open" "fn" "defn" "defn-"} hd))
                  (not (constructor? up)))

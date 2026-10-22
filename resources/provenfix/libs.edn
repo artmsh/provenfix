@@ -33,6 +33,8 @@
    ;; uses of a closed stream/reader are use-after-close; line-seq reads lazily
    :use
    {clojure.core/line-seq {:handle 0 :requires-open false :lazy true}
+    ;; data.xml parses lazily: the reader is read as the tree is walked
+    clojure.data.xml/parse {:handle 0 :requires-open false :lazy true}
     java.io.Reader/.read {:handle 0 :requires-open false :throws true}
     java.io.BufferedReader/.readLine {:handle 0 :requires-open false :throws true}
     java.io.InputStream/.read {:handle 0 :requires-open false :throws true}}

@@ -2,8 +2,11 @@
   "Shapes found in the AC8 evaluation (anonymised): handles opened inline as
   call arguments, opened behind multi-arity wrappers, wrapped in decorator
   streams, and consumed by slurp."
-  (:require [clojure.java.io :as io])
-  (:import (java.io BufferedInputStream)))
+  (:require [clojure.data.xml :as dxml]
+            [clojure.java.io :as io]
+            [clojure.zip :as zip])
+  (:import (java.io BufferedInputStream ByteArrayInputStream InputStreamReader)
+           (java.util.zip GZIPInputStream)))
 
 (defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]
                             [:java.closeable/must-close :leak :throw]}}
@@ -74,7 +77,9 @@
       (java.io.ByteArrayInputStream.)
       (java.util.zip.GZIPInputStream.)
       (java.io.InputStreamReader. "UTF-8")
+      ;; buffered for readLine
       (java.io.BufferedReader.)
+      ;;(.ready)
       (.readLine)))
 
 (defn ^{:provenfix/expect #{}}
@@ -90,3 +95,14 @@
   repair is offered."
   [f]
   (org.xml.sax.InputSource. (io/reader f)))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  gunzip-xml-lazy
+  "Not repairable by binding the reader: the zipper reads it after the close."
+  [^bytes ba]
+  (-> ba
+      (ByteArrayInputStream.)
+      (GZIPInputStream.)
+      (InputStreamReader. "UTF-8")
+      (dxml/parse)
+      (zip/xml-zip)))
