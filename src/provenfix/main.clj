@@ -21,6 +21,7 @@
    [nil "--baseline FILE" "check: accepted findings to ignore" :default core/baseline-file]
    [nil "--write-baseline" "check: record the current findings as accepted, then exit 0"]
    [nil "--fail-on-drift" "diff: also fail when a public var acquires a new obligation or precondition"]
+   [nil "--allow-spec-changes" "diff: do not fail when the change edits the spec files"]
    [nil "--fail-on KINDS" "comma-separated finding kinds that make check exit 1"
     :default #{:leak :violation :pre}
     :parse-fn #(set (map keyword (str/split % #",")))]
@@ -82,7 +83,8 @@
             :private (set (for [[sym _] (keys (:summaries r))
                                 :when (some-> (resolve sym) meta :private)]
                             sym))
-            :errors (:errors r)}))
+            :errors (:errors r)
+            :warnings (:warnings r)}))
     (emit-findings (:format opts) (:findings r)))
   (let [unloaded (filter #(str/starts-with? (str (:msg %)) "load failed") (:errors r))]
     (cond (seq unloaded)

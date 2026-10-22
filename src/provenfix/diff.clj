@@ -10,6 +10,7 @@
             [clojure.java.shell :as sh]
             [clojure.set :as set]
             [clojure.string :as str]
+            [clojure.walk :as walk]
             [provenfix.core :as core]
             [provenfix.re :as re]))
 
@@ -61,20 +62,32 @@
   {:new (core/subtract-findings (:findings head) (map core/finding-key (:findings base)))
    :fixed (core/subtract-findings (:findings base) (map core/finding-key (:findings head)))})
 
+(defn- positional
+  "Renames parameters to their positions so that renaming a parameter is not
+  drift; conjunctions/disjunctions compare as sets (their order follows names)."
+  [summary x]
+  (let [smap (zipmap (:args summary) (map #(symbol (str "$" %)) (range)))]
+    (walk/postwalk (fn [y]
+                     (cond (symbol? y) (get smap y y)
+                           (and (vector? y) (#{:and :or} (first y))) [(first y) (set (rest y))]
+                           :else y))
+                   x)))
+
 (defn- obligations [summary]
   (set (for [c (:cases summary)
              fu (:future c)
              :when (not (re/nullable? (:f fu)))]
-         [(boolean (:thrown? c)) (re/show (:f fu)) (:rule fu)])))
+         [(boolean (:thrown? c)) (positional summary (:f fu)) (:rule fu)])))
 
 (defn- preconditions [summary]
-  (set (for [p (:pre summary)] [(pr-str (:when p)) (re/show (:req p)) (pr-str (:alias-eq p))])))
+  (set (for [p (:pre summary)]
+         (positional summary [(:when p) (:req p) (:alias-eq p)]))))
 
 (defn contract-drift
   "Vars whose inferred contract changed in a way callers must act on."
   [base head]
   (vec
-   (for [[k hs] (:summaries head)
+   (for [[k hs] (sort-by (comp str key) (:summaries head))
          :let [bs (get-in base [:summaries k])]
          :when bs
          :let [new-obl (set/difference (obligations hs) (obligations bs))
@@ -83,21 +96,70 @@
                gone-pre (set/difference (preconditions bs) (preconditions hs))]
          :when (or (seq new-obl) (seq gone-obl) (seq new-pre) (seq gone-pre))]
      {:var (first k) :arity (second k) :private? (contains? (:private head) (first k))
+      :args (:args hs)
       :new-obligations new-obl :removed-obligations gone-obl
-      :new-preconditions new-pre :removed-preconditions gone-pre
-      :before (core/format-summary (first k) bs)
-      :after (core/format-summary (first k) hs)})))
+      :new-preconditions new-pre :removed-preconditions gone-pre})))
 
-(defn- unloaded
-  "Files whose namespace failed to load on either side: absent findings there
-  are not evidence of a fix (or of a regression)."
+;; ---------------------------------------------------------------- analysis loss
+
+(defn- load-failure? [e] (str/starts-with? (str (:msg e)) "load failed"))
+
+(defn- losses
+  "What one side could not analyse: {:files #{..} :vars {var #{reason}}}."
+  [r]
+  (reduce (fn [acc e]
+            (cond (load-failure? e) (update acc :files conj (:file e))
+                  (:var e) (update-in acc [:vars (:var e)] (fnil conj #{}) (:msg e))
+                  :else (update acc :files conj (:file e))))
+          {:files #{}
+           :vars (reduce (fn [m w] (update m (:fn w) (fnil conj #{}) (:msg w))) {} (:warnings r))}
+          (:errors r)))
+
+(defn incomparable
+  "Files and vars whose findings cannot be compared. Head-side loss the base
+  did not have hides findings (they would read as fixed); loss on both sides
+  is comparable only when both sides report the same findings for the var."
   [b h]
-  (into (sorted-set) (for [e (concat (:errors b) (:errors h))
-                           :when (str/starts-with? (str (:msg e)) "load failed")]
-                       (:file e))))
+  (let [lb (losses b) lh (losses h)
+        ;; a base file that does not load would make all its head findings "new"
+        file-loss (into (sorted-set)
+                        (concat (set/difference (:files lh) (:files lb))
+                                (keep #(when (load-failure? %) (:file %)) (:errors b))))
+        keys-of (fn [r v] (frequencies (map core/finding-key (filter #(= v (:fn %)) (:findings r)))))
+        var-loss (into (sorted-map)
+                       (for [[v reasons] (:vars lh)
+                             :when (or (not= reasons (get-in lb [:vars v]))
+                                       (not= (keys-of b v) (keys-of h v)))]
+                         [v reasons]))]
+    {:files file-loss :vars var-loss}))
 
-(defn- drop-files [r files]
-  (update r :findings #(remove (comp files :file :loc) %)))
+(defn- drop-incomparable [r {:keys [files vars]}]
+  (-> r
+      (update :findings #(remove (fn [f] (or (files (-> f :loc :file)) (contains? vars (:fn f)))) %))
+      (update :summaries #(into {} (remove (fn [[k _]] (contains? vars (first k)))) %))))
+
+;; ---------------------------------------------------------------- spec changes
+
+(defn- git-show [root rev rel]
+  (let [{:keys [exit out]} (sh/sh "git" "-C" (str root) "show" (str rev ":" rel))]
+    (when (zero? exit) out)))
+
+(defn spec-changes
+  "Spec files under the repository whose contents differ between base and head
+  (the working tree when head is nil). A patch must not edit its own judge."
+  [cwd base head spec-files]
+  (let [root (.getCanonicalFile (io/file (git cwd "rev-parse" "--show-toplevel")))
+        root-path (.toPath root)]
+    (vec (for [f spec-files
+               :let [p (.toPath (.getCanonicalFile (io/file f)))]
+               :when (.startsWith p root-path)
+               :let [rel (str (.relativize root-path p))
+                     before (git-show root base rel)
+                     after (if head (git-show root head rel) (when (.exists (io/file f)) (slurp f)))]
+               :when (not= before after)]
+           {:file rel :change (cond (nil? before) :added (nil? after) :removed :else :modified)}))))
+
+;; ---------------------------------------------------------------- driver
 
 (defn diff
   "Compares base revision against head (a revision, or nil for the working tree)."
@@ -106,42 +168,67 @@
         b (with-worktree cwd base #(analyse-dir % paths spec-files mode))
         h (if head
             (with-worktree cwd head #(analyse-dir % paths spec-files mode))
-            (analyse-dir cwd paths spec-files mode))]
-    (merge (compare-findings (drop-files b (unloaded b h)) (drop-files h (unloaded b h)))
-           {:drift (contract-drift b h)
-            :incomparable (unloaded b h)
+            (analyse-dir cwd paths spec-files mode))
+        inc* (incomparable b h)
+        b' (drop-incomparable b inc*)
+        h' (drop-incomparable h inc*)]
+    (merge (compare-findings b' h')
+           {:drift (contract-drift b' h')
+            :incomparable inc*
+            :spec-changes (spec-changes cwd base head spec-files)
             :base-errors (:errors b) :head-errors (:errors h)})))
 
-(defn- print-drift [{:keys [var arity new-obligations removed-obligations new-preconditions removed-preconditions]}]
-  (println (format "contract drift: %s/%s" var arity))
-  (doseq [[thrown? f rule] new-obligations]
-    (println (format "  + callers must now satisfy %s%s [%s]" f (if thrown? " (after it throws)" "") rule)))
-  (doseq [[thrown? f rule] removed-obligations]
-    (println (format "  - no longer requires %s%s [%s]" f (if thrown? " (after it throws)" "") rule)))
-  (doseq [[w r a] new-preconditions] (println (format "  + new precondition %s ⇒ %s %s" w r (if (= a "nil") "" a))))
-  (doseq [[w r a] removed-preconditions] (println (format "  - dropped precondition %s ⇒ %s %s" w r (if (= a "nil") "" a)))))
+(defn- show-positional [args x]
+  (walk/postwalk-replace (zipmap (map #(symbol (str "$" %)) (range)) args) x))
+
+(defn- print-drift [{:keys [var arity args new-obligations removed-obligations new-preconditions removed-preconditions]}]
+  (let [named #(show-positional args %)
+        show-pre (fn [[w r a]] (str (pr-str (named w)) " ⇒ " (re/show (named r)) (when a (str " " (pr-str (named a))))))]
+    (println (format "contract drift: %s/%s" var arity))
+    (doseq [[thrown? f rule] new-obligations]
+      (println (format "  + callers must now satisfy %s%s [%s]" (re/show (named f)) (if thrown? " (after it throws)" "") rule)))
+    (doseq [[thrown? f rule] removed-obligations]
+      (println (format "  - no longer requires %s%s [%s]" (re/show (named f)) (if thrown? " (after it throws)" "") rule)))
+    (doseq [p new-preconditions] (println "  + new precondition" (show-pre p)))
+    (doseq [p removed-preconditions] (println "  - dropped precondition" (show-pre p)))))
+
+(defn gate
+  "Exit code: 1 when the change introduces findings, hides analysis, edits the
+  specs that judge it (unless allowed), or adds obligations/preconditions to
+  public vars under --fail-on-drift."
+  [r opts]
+  (let [gating-drift (filter (fn [d] (and (not (:private? d))
+                                          (or (seq (:new-obligations d)) (seq (:new-preconditions d)))))
+                             (:drift r))]
+    (if (or (seq (:new r))
+            (seq (-> r :incomparable :files))
+            (seq (-> r :incomparable :vars))
+            (and (seq (:spec-changes r)) (not (:allow-spec-changes opts)))
+            (and (:fail-on-drift opts) (seq gating-drift)))
+      1 0)))
 
 (defn run-diff
   "CLI: provenfix diff [--base REV] [--head REV] PATH..."
   [opts paths]
   (let [spec-files ((requiring-resolve 'provenfix.main/spec-files*) opts)
         r (diff {:cwd "." :base (:base opts) :head (:head opts) :paths paths
-                 :spec-files spec-files :mode (if (:verify opts) :verify :bugs)})
-        gating-drift (filter (fn [d] (and (not (:private? d))
-                                          (or (seq (:new-obligations d)) (seq (:new-preconditions d)))))
-                             (:drift r))]
+                 :spec-files spec-files :mode (if (:verify opts) :verify :bugs)})]
     (case (:format opts)
-      "edn" (prn (update r :drift #(mapv (fn [d] (dissoc d :before :after)) %)))
+      "edn" (prn r)
       "sarif" (println ((requiring-resolve 'clojure.data.json/write-str)
                         ((requiring-resolve 'provenfix.main/sarif) (:new r))))
       (do
         (doseq [f (:new r)] (println "NEW" (core/format-finding f)) (println))
         (doseq [f (:fixed r)] (println "FIXED" (core/format-finding f)) (println))
         (run! print-drift (:drift r))
-        (binding [*out* *err*]
-          (doseq [[side es] [["base" (:base-errors r)] ["head" (:head-errors r)]], e es]
-            (println (str side " analysis error: " (:file e) " " (:form e) " - " (:msg e))))
-          (doseq [f (:incomparable r)] (println "not compared (does not load on one side):" f)))
         (println (format "%d new, %d fixed, %d contract change(s)"
                          (count (:new r)) (count (:fixed r)) (count (:drift r))))))
-    (if (or (seq (:new r)) (seq (:incomparable r)) (and (:fail-on-drift opts) (seq gating-drift))) 1 0)))
+    (binding [*out* *err*]
+      (doseq [[side es] [["base" (:base-errors r)] ["head" (:head-errors r)]], e es]
+        (println (str side " analysis error: " (:file e) " " (:form e) " - " (:msg e))))
+      (doseq [f (-> r :incomparable :files)] (println "not compared (not analysable on one side):" f))
+      (doseq [[v why] (-> r :incomparable :vars)] (println "not compared:" v "-" (str/join "; " why)))
+      (doseq [{:keys [file change]} (:spec-changes r)]
+        (println (format "spec file %s %s by this change%s" file (name change)
+                         (if (:allow-spec-changes opts) "" "; pass --allow-spec-changes to accept")))))
+    (gate r opts)))

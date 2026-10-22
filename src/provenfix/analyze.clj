@@ -720,7 +720,7 @@
 
 (defn analyze-program
   "fns: {var-sym {:arities [...] :loc ..}}. Returns {:summaries :findings :warnings :cache}.
-  :cache maps [var hash] -> {:summaries :findings} for non-recursive vars; the
+  :cache maps [var hash] -> {:summaries :findings :warnings} for non-recursive vars; the
   hash covers the var's IR (with locations), its callees' summaries, the specs
   and the mode, so a hit is exactly what re-analysis would produce."
   [specs fns & {:keys [max-iterations mode cache] :or {max-iterations 4 mode :bugs cache {}}}]
@@ -747,8 +747,10 @@
         (if hit
           (do (swap! (:summaries ctx) merge (:summaries hit))
               (swap! (:findings ctx) into (:findings hit))
+              (swap! (:warnings ctx) into (:warnings hit))
               (swap! new-cache assoc ckey hit))
-          (let [findings-start (count @(:findings ctx))]
+          (let [findings-start (count @(:findings ctx))
+                warnings-start (count @(:warnings ctx))]
             (loop [i 0]
               (let [before @(:summaries ctx)
                     findings-before @(:findings ctx)]
@@ -763,7 +765,8 @@
             (when ckey
               (swap! new-cache assoc ckey
                      {:summaries (into {} (filter (fn [[k _]] (= s0 (first k)))) @(:summaries ctx))
-                      :findings (subvec @(:findings ctx) findings-start)}))))))
+                      :findings (subvec @(:findings ctx) findings-start)
+                      :warnings (subvec @(:warnings ctx) warnings-start)}))))))
     {:summaries @(:summaries ctx)
      :findings (vec (distinct @(:findings ctx)))
      :warnings (vec (distinct @(:warnings ctx)))

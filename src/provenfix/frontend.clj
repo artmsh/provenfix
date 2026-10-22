@@ -178,8 +178,11 @@
                            acc))
                        acc defs))
              (catch Throwable t
-               (update acc :errors conj {:form (pr-str (take 2 form))
-                                         :msg (.getMessage t)})))))
+               (update acc :errors conj
+                       (cond-> {:form (pr-str (take 2 form)) :msg (.getMessage t)}
+                         ;; the var whose analysis was lost, when the form names one
+                         (and (seq? form) (symbol? (second form)))
+                         (assoc :var (symbol (str ns-sym) (name (second form))))))))))
        {:ns ns-sym :file file :fns {} :errors []}
        forms))))
 
