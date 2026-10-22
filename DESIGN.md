@@ -182,6 +182,48 @@ The recommendation is to build F1 first. It is the fastest route to the precise 
 | M5 | LSP server with diagnostics and code actions; optional clojure-lsp shim; F2 if required | AC7 |
 | M6 | Real-world evaluation, deferred traces for laziness (A.7), bag predicates, protocol/multimethod dispatch unions | AC8 |
 
+## 8a. M6 results (2026-10-22, commit 947790f)
+
+Shipped specs only (`libs.edn`, one `:java/closeable` lifecycle), `--no-cache`, mode `bugs`. Findings were triaged by hand: *true* means the handle really is not closed on that path; *low* means the true leak only holds memory or native buffers until GC (in-memory or gzip streams).
+
+| corpus | files | fns | findings | true (of which low) | FP | precision |
+|---|---|---|---|---|---|---|
+| next.jdbc 9ca4e70 | 18 | 271 | 0 | – | – | – |
+| usermanager-example d85f20d | 3 | 36 | 0 | – | – | – |
+| babashka/fs 97f1a6c | 1 | 175 | 1 | 1 (1) | 0 | 1/1 |
+| clj-http fe257f7 | 9 | 266 | 7 | 4 (4) | 3 | 4/7 |
+| migratus 8c7fa94 | 9 | 226 | 2 | 0 | 2 | 0/2 |
+| aws-api b4162ea | 33 | 324 | 4 | 0 | 4 | 0/4 |
+| **open source total** | 73 | 1298 | 14 | 5 (5) | 9 | 36 % |
+| private monorepo (35 projects) | 1084 | 10804 | 37 | 35 (17) | 2 | 95 % |
+
+Open-source false positives by cause:
+- an in-memory stream stored in a structure the analysis cannot follow (aws-api ×4: a map whose key and value are both computed; `merge` over a `reduce-kv`; the exceptional path of an `io/reader` over a byte array);
+- a response body that reaches the caller through several map transformations (clj-http ×2);
+- a wrapper whose `.read` probe may throw, where the caller arguably owns the stream (clj-http ×1);
+- a close that depends on a configuration flag (migratus ×2).
+
+The private true positives include non-pooled JDBC connections opened on every call, and a read-only connection left idle in a transaction for a whole daily job. The remainder are reader/stream leaks on normal and exceptional paths, and protocol extensions that hand a fresh stream to `setBinaryStream`, which the dispatch union found.
+
+Recall evidence:
+- a grep of the largest private service (1206 fns) found no open outside `with-open`, and the analysis found 0;
+- next.jdbc reports nothing after the idempotent-close fix;
+- the A.7, bag and dispatch fixtures are mutation-checked: removing any one mechanism fails at least one fixture.
+
+Engine fixes driven by the open-source run, each with a corpus fixture:
+- `Closeable.close` is idempotent;
+- consuming a map consumes its fields;
+- `next`/`rest` give a fresh representative element, so a loop's second unfolding does not replay events on the first;
+- handles created inside a lazy body are not deferred;
+- `reduce` returns its last accumulator;
+- `assoc` and map literals with one computed key, and singleton collections, set the representative element;
+- `merge`/`into`/`concat`/`vec`/`set`/`conj` transfer ownership to the result's element.
+
+Analysis loss:
+- 12 vars hit the path cap and 2 exceed the work budget (10⁶ steps), all in the two largest services;
+- 2 private library namespaces and 1 aws-api namespace do not load because of missing optional dependencies;
+- the largest service (749 files, 7.5k fns) takes 8.3 min on a quiet laptop, against about 4 min before laziness and bags. Part of the difference is the budget change: the old 20 s limit cut off functions that the step budget lets finish.
+
 ## 9. Open question
 
 The frontend decision turns on whether loading target namespaces during analysis is acceptable. That covers your own monorepo in the editor (C) and, separately, unreviewed agent patches in the gate (B). If both are acceptable, F1 alone suffices; if B or C forbids it, F2 moves from M5 into M1 and becomes the primary frontend.
