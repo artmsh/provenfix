@@ -32,7 +32,8 @@
        "  provenfix check [opts] PATH...    report contract violations\n"
        "  provenfix infer [opts] PATH...    print inferred specifications\n"
        "  provenfix fix   [opts] PATH...    propose (or --apply) verified patches\n"
-       "  provenfix diff  [opts] PATH...    new/fixed violations and contract drift vs --base\n"))
+       "  provenfix diff  [opts] PATH...    new/fixed violations and contract drift vs --base\n"
+       "  provenfix lsp                     language server on stdio (diagnostics, repair code actions)\n"))
 
 (defn spec-files* [opts]
   (let [given (:specs opts)]
@@ -129,7 +130,8 @@
         dispatch {"check" run-check
                   "infer" run-infer
                   "fix" (fn [o p] ((requiring-resolve 'provenfix.repair/run-fix) o p))
-                  "diff" (fn [o p] ((requiring-resolve 'provenfix.diff/run-diff) o p))}]
+                  "diff" (fn [o p] ((requiring-resolve 'provenfix.diff/run-diff) o p))
+                  "lsp" (fn [o p] ((requiring-resolve 'provenfix.lsp/run-lsp) o p))}]
     (cond
       (or (:help options) (nil? cmd)) (do (println usage) (println summary) (System/exit 0))
       errors (do (binding [*out* *err*] (run! println errors)) (System/exit 2))
