@@ -105,3 +105,23 @@
   (let [tx (db/begin-transaction! ds)]
     (swap! registry assoc :tx tx)
     :registered))
+
+;; Aliasing (DESIGN §5): undecided identity between parameters becomes a
+;; precondition instead of a finding.
+(defn ^{:provenfix/expect #{}}
+  commit-then-use [a b]
+  (db/commit! a)
+  (db/execute! b 1))
+
+(defn ^{:provenfix/expect #{[:pg.tx/use-after-close :pre :normal]
+                            [:pg.tx/must-close :leak :throw]}}
+  same-tx-twice [ds]
+  (let [tx (db/begin-transaction! ds)]
+    (commit-then-use tx tx)))
+
+(defn ^{:provenfix/expect #{[:pg.tx/must-close :leak :throw]}}
+  two-txs [ds]
+  (let [t1 (db/begin-transaction! ds)
+        t2 (db/begin-transaction! ds)]
+    (commit-then-use t1 t2)
+    (db/commit! t2)))

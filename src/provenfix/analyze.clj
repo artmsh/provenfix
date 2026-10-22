@@ -24,9 +24,10 @@
 ;; ---------------------------------------------------------------- context
 
 (defn make-ctx
-  "specs: output of provenfix.spec/compile-specs."
-  [specs]
+  "specs: output of provenfix.spec/compile-specs. mode: :bugs (default) or :verify."
+  [specs mode]
   {:specs specs
+   :mode mode
    :summaries (atom {})          ; [sym arity] -> summary ; [sym :variadic n] too
    :findings (atom [])
    :warnings (atom [])
@@ -78,33 +79,55 @@
 
 ;; ---------------------------------------------------------------- events
 
+(defn- alias-hazards
+  "Values u in obligation o whose identity with event value v is undecided and
+  whose identification would make the event a violation (DESIGN §5)."
+  [st o [l v] c]
+  (for [u (re/values (:f o))
+        :when (= :unknown (pure/eq-status (:pi st) v u))
+        :let [cv (c v) cu (c u)
+              c' (fn [x] (let [y (c x)] (if (= y cv) cu y)))]
+        :when (= :bot (re/residual (:f o) [l v] c'))]
+    [:= v u]))
+
+(defn- violation-msg [o l v]
+  (fn [pv]
+    (format "%s violates %s, required by %s at line %s"
+            (re/show-event [l (pv v)])
+            (re/show (re/map-values (:f o) pv))
+            (-> o :origin :callee)
+            (-> o :origin :loc :line))))
+
 (defn- emit
-  "Appends event [l v] at loc and subtracts it from every pending obligation."
+  "Appends event [l v] at loc and subtracts it from every pending obligation.
+  Undecided aliasing is assumed distinct; when identifying the values would
+  violate an obligation, the assumption becomes a precondition of the current
+  function ({:when v=u :req ⊥}), and in --verify mode also a latent finding."
   [ctx st [l v] loc]
   (let [c (canon st)
         ev {:l l :v v :loc loc}
-        obls (reduce
-              (fn [acc o]
-                (let [r (re/residual (:f o) [l v] c)]
-                  (cond
-                    (= r :bot)
-                    (do (report! ctx (update st :hist conj ev)
-                                 {:kind :violation
-                                  :rule (:rule o)
-                                  :loc loc
-                                  :origin (:origin o)
-                                  :event {:l l :v v}
-                                  :msg (fn [pv]
-                                         (format "%s violates %s, required by %s at line %s"
-                                                 (re/show-event [l (pv v)])
-                                                 (re/show (re/map-values (:f o) pv))
-                                                 (-> o :origin :callee)
-                                                 (-> o :origin :loc :line)))})
-                        acc)
-                    (= r re/universe) acc
-                    :else (conj acc (assoc o :f r)))))
-              [] (:obls st))]
-    (-> st (update :hist conj ev) (assoc :obls obls))))
+        st' (update st :hist conj ev)
+        [obls reqs]
+        (reduce
+         (fn [[acc reqs] o]
+           (let [r (re/residual (:f o) [l v] c)
+                 hz (alias-hazards st o [l v] c)]
+             (doseq [eq hz :when (= :verify (:mode ctx))]
+               (report! ctx st' {:kind :violation :rule (:rule o) :loc loc :origin (:origin o)
+                                 :event {:l l :v v} :assumed eq :msg (violation-msg o l v)}))
+             (let [reqs (into reqs (for [eq hz]
+                                     {:alias-eq eq :req :bot :rule (:rule o)
+                                      :callee (-> o :origin :callee) :loc loc}))]
+               (cond
+                 (= r :bot)
+                 (do (report! ctx st' {:kind :violation :rule (:rule o) :loc loc :origin (:origin o)
+                                       :event {:l l :v v} :msg (violation-msg o l v)
+                                       :decisions (:decisions st) :obligation (:f o)})
+                     [acc reqs])
+                 (= r re/universe) [acc reqs]
+                 :else [(conj acc (assoc o :f r)) reqs]))))
+         [[] []] (:obls st))]
+    (-> st' (assoc :obls obls) (update :reqs into reqs))))
 
 (declare consume*)
 
@@ -182,8 +205,9 @@
 
 (defn- pre-frame
   "What the caller's history must look like for `req` to hold after the local
-  history; nil when the local history already satisfies it, :bot when nothing can."
-  [st theta]
+  history; nil when the local history already satisfies it, :bot when nothing can.
+  In bug-finding mode a requirement about opaque values is not reported."
+  [ctx st theta]
   (let [c (canon st)
         h (mapv (juxt :l :v) (remove #(= ::consume (:l %)) (:hist st)))
         r (re/right-quotient theta h c)
@@ -194,27 +218,44 @@
         r' (re/inter r u)
         consts (filter pure/constant? (map c (re/values theta)))]
     (cond (some nil? consts) nil   ; nil handles are the unchecked-failure rule's concern
-          (and (re/empty-lang? r' c) (some pure/opaque? locals)) nil
+          (and (re/empty-lang? r' c) (some pure/opaque? locals) (not= :verify (:mode ctx))) nil
           (re/empty-lang? r' c) :bot
           (re/included? u r' c) nil
           :else r')))
 
-(defn- check-pre [ctx loc callee st {cnd :when req :req rule :rule}]
-  (let [yes (pure/add (:pi st) cnd)
-        no (pure/add (:pi st) [:not cnd])]
-    (concat
-     (map #(assoc st :pi %) no)
-     (for [pi yes
-           :let [st (assoc st :pi pi)
-                 fr (pre-frame st req)]]
-       (cond
-         (nil? fr) st
-         (= :bot fr) (do (report! ctx st {:kind :pre :rule rule :loc loc
-                                          :origin {:callee callee :loc loc}
-                                          :msg (fn [pv] (format "%s requires history %s" callee
-                                                                (re/show (re/map-values req pv))))})
-                         st)
-         :else (update st :reqs conj {:req fr :rule rule :callee callee :loc loc}))))))
+(defn- decide-when
+  "Splits st on a requirement's path condition, then decides its alias equality
+  (if any) with eq-status, so separately created values are never assumed
+  equal. Returns [[state applies?] ...] with applies? true, false or :unknown."
+  [st cnd alias-eq]
+  (for [[st ok] (concat (map (fn [pi] [(assoc st :pi pi) false]) (pure/add (:pi st) [:not cnd]))
+                        (map (fn [pi] [(assoc st :pi pi) true]) (pure/add (:pi st) cnd)))]
+    (if (and ok alias-eq)
+      [st (case (pure/eq-status (:pi st) (nth alias-eq 1) (nth alias-eq 2))
+            :eq true :neq false :unknown :unknown)]
+      [st ok])))
+
+(defn- check-pre [ctx loc callee st {cnd :when req :req rule :rule eq :alias-eq}]
+  (for [[st applies?] (decide-when st cnd eq)]
+    (cond
+      (false? applies?) st
+      ;; undecided alias condition: becomes our own precondition
+      (= :unknown applies?) (update st :reqs conj {:alias-eq eq :req req :rule rule
+                                                   :callee callee :loc loc})
+      :else
+      (let [fr (pre-frame ctx st req)]
+        (cond
+          (nil? fr) st
+          (= :bot fr)
+          (do (report! ctx st {:kind :pre :rule rule :loc loc
+                               :origin {:callee callee :loc loc}
+                               :msg (if eq
+                                      (fn [pv] (format "%s requires distinct arguments: %s and %s are the same value"
+                                                       callee (pv (nth eq 1)) (pv (nth eq 2))))
+                                      (fn [pv] (format "%s requires history %s" callee
+                                                       (re/show (re/map-values req pv)))))})
+              st)
+          :else (update st :reqs conj {:req fr :rule rule :callee callee :loc loc}))))))
 
 (defn- inst
   "Instantiates summary values via map m (formals, ret, fresh)."
@@ -250,7 +291,8 @@
                          (mapcat #(check-pre ctx loc callee %
                                              {:when (pure/subst-formula (:when p) m)
                                               :req (re/map-values (:req p) (partial inst m))
-                                              :rule (:rule p)})
+                                              :rule (:rule p)
+                                              :alias-eq (some-> (:alias-eq p) (pure/subst-formula m))})
                                  sts))
                        [st] (:pre summ))]
     (vec
@@ -267,6 +309,7 @@
                                    :on-throw (:on-throw fu :must)
                                    :origin {:callee callee :loc loc}}))
              (assoc :k (if (:thrown? c) :throw :normal))
+             (cond-> (:thrown? c) (assoc :throw-loc loc))
              (set-val r)))))))
 
 ;; ---------------------------------------------------------------- built-in value semantics
@@ -409,8 +452,27 @@
         r2 (step (:again r1))]
     (concat (:done r1) (:done r2))))
 
+(def ^:private leaf-ops #{:const :local :var-ref :get :map :coll :fn :call :opaque})
+
+(declare ev*)
+
 (defn ev
-  "Evaluates IR node n from state st; returns a seq of states."
+  "Evaluates IR node n from state st; returns a seq of states. Each state
+  remembers the location of the expression that produced its value (:val-loc),
+  the branch decisions taken (:decisions) and where it started throwing
+  (:throw-loc); repair uses these to place patches on the right path."
+  [ctx st n]
+  (if (abrupt? st)
+    [st]
+    (let [out (ev* ctx st n)]
+      (if (leaf-ops (:op n))
+        (map (fn [s] (cond (= :normal (:k s)) (assoc s :val-loc (:loc n))
+                           (and (= :throw (:k s)) (nil? (:throw-loc s))) (assoc s :throw-loc (:loc n))
+                           :else s))
+             out)
+        out))))
+
+(defn- ev*
   [ctx st n]
   (if (abrupt? st)
     [st]
@@ -438,9 +500,10 @@
                 (if (abrupt? s) s (assoc s :k :recur :recur-vals vs :loop-id (:loop-id n))))
        :if (mapcat (fn [s]
                      (if (abrupt? s) [s]
-                         (let [f (test-formula s (:val s))]
-                           (concat (mapcat #(ev ctx % (:then n)) (assume s f))
-                                   (mapcat #(ev ctx % (:else n)) (assume s [:not f]))))))
+                         (let [f (test-formula s (:val s))
+                               dec (fn [s b] (update s :decisions (fnil conj []) {:loc (:loc n) :branch b}))]
+                           (concat (mapcat #(ev ctx (dec % :then) (:then n)) (assume s f))
+                                   (mapcat #(ev ctx (dec % :else) (:else n)) (assume s [:not f]))))))
                    (ev ctx st (:test n)))
        :choice (mapcat (fn [s] (if (abrupt? s) [s] (mapcat #(ev ctx s %) (:branches n))))
                        (ev ctx st (:test n)))
@@ -467,16 +530,17 @@
                            (= :expr (:kind t)) (call-closure ctx s (first vs) (vec (rest vs)) (:loc n))
                            :else (dispatch-call ctx s n vs (:loc n))))
                        (ev-seq ctx st nodes)))
-       :throw (for [s (ev ctx st (:ex n))] (if (abrupt? s) s (assoc s :k :throw)))
+       :throw (for [s (ev ctx st (:ex n))] (if (abrupt? s) s (assoc s :k :throw :throw-loc (:loc n))))
        :try (let [body (ev ctx st (:body n))
                   caught (mapcat
                           (fn [s]
                             (if (and (= :throw (:k s)) (seq (:catches n)))
-                              (let [handled (mapcat (fn [{:keys [local body]}]
-                                                      (ev ctx (-> s (assoc :k :normal)
+                              (let [handled (mapcat (fn [i {:keys [local body]}]
+                                                      (ev ctx (-> s (assoc :k :normal) (dissoc :throw-loc)
+                                                                  (update :decisions (fnil conj []) {:loc (:loc n) :branch [:catch i]})
                                                                   (assoc-in [:env local] (fresh ctx)))
                                                           body))
-                                                    (:catches n))]
+                                                    (range) (:catches n))]
                                 (if (some (comp definite-catch? :class) (:catches n))
                                   handled
                                   (cons s handled)))
@@ -535,6 +599,10 @@
                                      (do (report! ctx st {:kind :leak :rule (:rule o)
                                                           :loc (or (-> o :origin :loc) (:exit-loc ctx))
                                                           :exit-loc (:exit-loc ctx)
+                                                          :tail-loc (:val-loc st)
+                                                          :throw-loc (:throw-loc st)
+                                                          :decisions (:decisions st)
+                                                          :obligation (:f o)
                                                           :origin (:origin o)
                                                           :msg (fn [pv]
                                                                  (format "obligation %s from %s at line %s is not met on %s exit"
@@ -556,11 +624,13 @@
         pres (for [st states
                    r (:reqs st)
                    :let [c (pure/canon-fn (:pi st) (rank-fn params))
-                         vs (map c (re/values (:req r)))]
+                         eq (when-let [[_ a b] (:alias-eq r)] [:= (c a) (c b)])
+                         vs (concat (map c (re/values (:req r))) (rest eq))]
                    :when (every? #(or (pure/constant? %) (pre-keep? (pure/root %))) vs)]
-               {:when (pure/->formula (pure/project (:pi st) pre-keep?))
-                :req (re/map-values (:req r) c)
-                :rule (:rule r)})]
+               (cond-> {:when (pure/->formula (pure/project (:pi st) pre-keep?))
+                        :req (re/map-values (:req r) c)
+                        :rule (:rule r)}
+                 eq (assoc :alias-eq eq)))]
     {:args params
      :pre (vec (distinct pres))
      :cases (vec (distinct cases))
@@ -618,8 +688,8 @@
 
 (defn analyze-program
   "fns: {var-sym {:arities [...] :loc ..}}. Returns {:summaries :findings :warnings}."
-  [specs fns & {:keys [max-iterations] :or {max-iterations 4}}]
-  (let [ctx (make-ctx specs)
+  [specs fns & {:keys [max-iterations mode] :or {max-iterations 4 mode :bugs}}]
+  (let [ctx (make-ctx specs mode)
         fns (into {} (remove (fn [[s _]] (get-in specs [:fns s]))) fns)
         graph (into {} (for [[s {:keys [arities]}] fns]
                          [s (into #{} (filter fns) (calls-in arities))]))]

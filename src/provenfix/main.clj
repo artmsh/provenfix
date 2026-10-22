@@ -16,6 +16,7 @@
    [nil "--base REV" "diff: base git revision" :default "HEAD"]
    [nil "--head REV" "diff: head revision (default: working tree)"]
    [nil "--apply" "fix: write patches to the files"]
+   [nil "--verify" "over-approximate: also report findings that rest on undecided aliasing or opaque values"]
    [nil "--fail-on KINDS" "comma-separated finding kinds that make check exit 1"
     :default #{:leak :violation :pre}
     :parse-fn #(set (map keyword (str/split % #",")))]
@@ -62,7 +63,8 @@
         (println (count findings) "finding(s)"))))
 
 (defn run-check [opts paths]
-  (let [r (core/check {:paths paths :specs (core/load-specs (spec-files opts))})]
+  (let [r (core/check {:paths paths :specs (core/load-specs (spec-files opts))
+                       :mode (if (:verify opts) :verify :bugs)})]
     (doseq [e (:errors r)] (binding [*out* *err*] (println "analysis error:" (:file e) (:form e) "-" (:msg e))))
     (emit-findings (:format opts) (:findings r))
     (if (some (comp (:fail-on opts) :kind) (:findings r)) 1 0)))

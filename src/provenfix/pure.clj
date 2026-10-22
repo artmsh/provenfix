@@ -217,7 +217,7 @@
 (defn subst-formula
   "Rewrites terms inside a (non-normalised) formula."
   [f m]
-  (letfn [(st [t] (if (path? t) [:get (st (second t)) (nth t 2)] (get m t t)))]
+  (letfn [(st [t] (if (path? t) [:get (st (second t)) (nth t 2)] (if (map? m) (get m t t) (m t))))]
     (cond (boolean? f) f
           :else (let [[o & xs] f]
                   (case o

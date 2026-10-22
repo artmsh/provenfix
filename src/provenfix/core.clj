@@ -24,7 +24,7 @@
 
 (defn- dedupe-findings [fs]
   (->> fs
-       (group-by (juxt finding-id (comp :line :loc) (comp :line :loc :origin)))
+       (group-by (juxt finding-id (comp :line :loc) (comp :line :loc :origin) :assumed))
        vals
        (map first)
        (sort-by (juxt (comp :file :loc) (comp :line :loc) (comp str :rule)))
@@ -39,12 +39,12 @@
   "Analyses `paths` (files or directories). Options:
      :specs  compiled specs (see load-specs) or a user spec map
      :ns-filter predicate on namespace symbols"
-  [{:keys [paths specs]}]
+  [{:keys [paths specs mode] :or {mode :bugs}}]
   (let [specs (if (contains? specs :fns) specs (spec/compile-specs (spec/merge-user-specs (builtin-specs) specs)))
         files (fe/source-files paths)
         parsed (mapv fe/analyze-file files)
         fns (apply merge (map :fns parsed))
-        result (analyze/analyze-program specs fns)]
+        result (analyze/analyze-program specs fns :mode mode)]
     (assoc result
            :findings (dedupe-findings (:findings result))
            :errors (vec (mapcat (fn [p] (map #(assoc % :file (:file p)) (:errors p))) parsed))
