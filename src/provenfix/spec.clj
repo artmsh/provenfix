@@ -120,21 +120,21 @@
                     :future (cond-> [[(if fails [:not fails] true) [:F [:ev (:close L) h]]
                                       {:rule (:must-close L) :on-throw on-throw*}]]
                               fails (conj [fails [:G [:not-any h]] {:rule (:unchecked L)}]))}]))
-     (into {} (for [[k {:keys [handle] :as o}] close
+     (into {} (for [[k {:keys [handle requires-open] :or {requires-open true} :as o}] close
                     :let [args (spec-of o (arity-for o))
                           h (handle-value args handle)]]
                 [k {:args args
                     :throws (:throws o)
-                    :pre [[true [:P [:ev (:open L) h]] {:rule (:not-open L)}]]
+                    :pre (if requires-open [[true [:P [:ev (:open L) h]] {:rule (:not-open L)}]] [])
                     :post [[true [:ev (:close L) h]]]
                     :future [[true (walk/postwalk-replace {'h h} after-close)
                               {:rule (:after-close L)}]]}]))
-     (into {} (for [[k {:keys [handle] :as o}] use
+     (into {} (for [[k {:keys [handle requires-open] :or {requires-open true} :as o}] use
                     :let [args (spec-of o (arity-for o))
                           h (handle-value args handle)]]
                 [k {:args args
                     :throws (:throws o)
-                    :pre [[true [:P [:ev (:open L) h]] {:rule (:not-open L)}]]
+                    :pre (if requires-open [[true [:P [:ev (:open L) h]] {:rule (:not-open L)}]] [])
                     :post [[true [:ev (:use L) h]]]}])))))
 
 ;; ---------------------------------------------------------------- brackets, escapes, HOFs

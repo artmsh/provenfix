@@ -65,7 +65,10 @@
 (defn run-check [opts paths]
   (let [r (core/check {:paths paths :specs (core/load-specs (spec-files opts))
                        :mode (if (:verify opts) :verify :bugs)})]
-    (doseq [e (:errors r)] (binding [*out* *err*] (println "analysis error:" (:file e) (:form e) "-" (:msg e))))
+    (binding [*out* *err*]
+      (doseq [e (:errors r)] (println "analysis error:" (:file e) (:form e) "-" (:msg e)))
+      (doseq [w (:warnings r)] (println "warning:" (:fn w) (:msg w)))
+      (println (format "analysed %d files, %d functions" (count (:files r)) (count (:summaries r)))))
     (emit-findings (:format opts) (:findings r))
     (if (some (comp (:fail-on opts) :kind) (:findings r)) 1 0)))
 

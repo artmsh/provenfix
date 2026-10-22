@@ -159,6 +159,17 @@
                  (if (contains? cls r) (best r #{}) t')))]
        canon))))
 
+(def ^:private canon-cache (atom {}))
+
+(defn canon-of
+  "Memoised (canon-fn cs) with the default ranking."
+  [cs]
+  (or (get @canon-cache cs)
+      (let [f (canon-fn cs)]
+        (when (> (count @canon-cache) 20000) (reset! canon-cache {}))
+        (swap! canon-cache assoc cs f)
+        f)))
+
 (defn eq-status
   "Is a = b under conj? :eq, :neq or :unknown. Fresh values are distinct from
   every other non-constant term unless an equality says otherwise."

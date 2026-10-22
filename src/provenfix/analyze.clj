@@ -53,7 +53,7 @@
 (defn namer
   "Renders values with the source names of the locals bound to them."
   [st]
-  (let [c (pure/canon-fn (:pi st))
+  (let [c (pure/canon-of (:pi st))
         names (reduce (fn [m [local v]]
                         (let [k (c v)]
                           (if (contains? m k) m (assoc m k (symbol (pretty-value local))))))
@@ -75,7 +75,7 @@
                   :path-kind (if (= :throw (:k st)) :throw :normal)
                   :witness (mapv (fn [e] (assoc (select-keys e [:l :v :loc]) :name (pv (:v e)))) (:hist st))))))
 
-(defn- canon [st] (pure/canon-fn (:pi st)))
+(defn- canon [st] (pure/canon-of (:pi st)))
 
 ;; ---------------------------------------------------------------- events
 
@@ -430,6 +430,28 @@
                     acc))
           [[st []]] nodes))
 
+(defn- merge-key [st]
+  [(:k st) (:obls st) (:hist st) (:reqs st) (:env st) (:recur-vals st) (:loop-id st)])
+
+(defn- merge-states
+  "Joins paths that agree on everything a finding or a later event can observe
+  (obligations, history, requirements, bindings). The path constraint becomes
+  the literals common to all of them and differing values become fresh."
+  [ctx states]
+  (if (< (count states) 2)
+    states
+    (vec (for [[_ group] (group-by merge-key states)]
+           (if (= 1 (count group))
+             (first group)
+             (let [s0 (first group)
+                   common (reduce (fn [acc s] (filterv (set (:pi s)) acc)) (:pi s0) (rest group))
+                   vals (set (map :val group))]
+               (assoc s0
+                      :pi common
+                      :val (if (= 1 (count vals)) (first vals) (fresh ctx))
+                      :closures (apply merge (map :closures group))
+                      :bools (apply merge (map :bools group)))))))))
+
 (defn- cap [ctx states]
   (if (> (count states) *max-states*)
     (do (swap! (:warnings ctx) conj {:fn (:fn ctx) :msg (str "path cap " *max-states* " reached")})
@@ -464,7 +486,8 @@
   [ctx st n]
   (if (abrupt? st)
     [st]
-    (let [out (ev* ctx st n)]
+    (let [out (ev* ctx st n)
+          out (if (#{:if :choice :try :loop :call :let :do} (:op n)) (merge-states ctx out) out)]
       (if (leaf-ops (:op n))
         (map (fn [s] (cond (= :normal (:k s)) (assoc s :val-loc (:loc n))
                            (and (= :throw (:k s)) (nil? (:throw-loc s))) (assoc s :throw-loc (:loc n))

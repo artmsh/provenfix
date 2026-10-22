@@ -245,12 +245,23 @@
 (defn equivalent? [t1 t2 & [canon]]
   (and (included? t1 t2 (or canon identity)) (included? t2 t1 (or canon identity))))
 
+(def ^:private residual-cache (atom {}))
+
 (defn residual
   "Subtracts the concrete event `e` from obligation `t` (SAS'25 trace
-  subtraction). Returns :bot when no continuation can satisfy `t` any more."
+  subtraction). Returns :bot when no continuation can satisfy `t` any more.
+  Memoised on the value classes that matter to t and e."
   [t e canon]
-  (let [t' (deriv t e (canon-fn canon))]
-    (if (empty-lang? t' canon) :bot t')))
+  (let [m (into {} (map (fn [u] [u (canon u)])) (conj (values t) (second e)))
+        k [t e m]]
+    (if-let [hit (get @residual-cache k)]
+      hit
+      (let [c (fn [x] (get m x (canon x)))
+            t' (deriv t e (canon-fn c))
+            r (if (empty-lang? t' c) :bot t')]
+        (when (> (count @residual-cache) 100000) (reset! residual-cache {}))
+        (swap! residual-cache assoc k r)
+        r))))
 
 (defn residual-word [t events canon]
   (reduce (fn [t e] (if (= t :bot) (reduced :bot) (residual t e canon))) t events))
