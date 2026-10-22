@@ -113,9 +113,10 @@
                           fails (some-> fails-when (subst-ret h))]]
                 [k {:args args
                     :throws (:throws o)
+                    ;; a successfully opened handle is never a boolean
                     :post (if fails
-                            [[fails :eps] [[:not fails] [:ev (:open L) h]]]
-                            [[true [:ev (:open L) h]]])
+                            [[fails :eps] [[:and [:not fails] [:not= h false]] [:ev (:open L) h]]]
+                            [[[:not= h false] [:ev (:open L) h]]])
                     :future (cond-> [[(if fails [:not fails] true) [:F [:ev (:close L) h]]
                                       {:rule (:must-close L) :on-throw on-throw*}]]
                               fails (conj [fails [:G [:not-any h]] {:rule (:unchecked L)}]))}]))
@@ -178,8 +179,9 @@
 (defn- interop-key
   "java.sql.Connection/.close -> {:class \"java.sql.Connection\" :method \"close\"}"
   [k]
-  (when (and (symbol? k) (namespace k) (.startsWith (name k) "."))
-    {:class (namespace k) :method (subs (name k) 1)}))
+  (when (and (symbol? k) (namespace k))
+    (cond (.startsWith (name k) ".") {:class (namespace k) :method (subs (name k) 1)}
+          (and (= "new" (name k)) (re-find #"\.[A-Z]" (namespace k))) {:class (namespace k) :method "new"})))
 
 (defn compile-specs
   "User spec map -> {:fns {sym summary} :interop [{:class :method :summary}] :config ..}.

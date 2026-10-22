@@ -16,6 +16,9 @@
 
 (defn path? [t] (and (vector? t) (= :get (first t))))
 (defn fresh? [t] (and (symbol? t) (nil? (namespace t)) (.startsWith (name t) "%")))
+(defn opaque?
+  "Fresh values produced by code the analysis cannot see (`%?n`)."
+  [t] (and (fresh? t) (.startsWith (name t) "%?")))
 (defn constant? [t] (not (or (symbol? t) (path? t))))
 
 (defn root [t] (if (path? t) (recur (second t)) t))
@@ -130,16 +133,31 @@
 
 (defn canon-fn
   "Returns a function mapping each term to the representative of its class,
-  choosing the representative with the lowest (rank term)."
+  choosing the representative with the lowest (rank term). Path members are
+  ranked by their canonical form, so a class containing [:get %m :k] where %m
+  = ret is represented by [:get ret :k]."
   ([cs] (canon-fn cs (constantly 0)))
   ([cs rank]
    (let [cc (congruence cs)
-         best (into {} (for [[r ts] (classes cc)]
-                         [r (first (sort-by (juxt #(if (constant? %) -1 (rank %)) pr-str) ts))]))]
-     (fn canon [t]
-       (let [t (if (path? t) [:get (canon (second t)) (nth t 2)] t)
-             r (find* (:parent cc) t)]
-         (get best r t))))))
+         cls (classes cc)
+         memo (atom {})
+         key-of (fn [t] [(if (constant? t) -1 (rank t)) (pr-str t)])]
+     (letfn [(best [r seen]
+               (if (contains? @memo r)
+                 (@memo r)
+                 (let [ms (get cls r)
+                       forms (for [t ms
+                                   :let [br (when (path? t) (find* (:parent cc) (second t)))]
+                                   :when (not (and (path? t) (seen br)))]
+                               (if (path? t) [:get (best br (conj seen r)) (nth t 2)] t))
+                       b (if (seq forms) (first (sort-by key-of forms)) r)]
+                   (swap! memo assoc r b)
+                   b)))
+             (canon [t]
+               (let [t' (if (path? t) [:get (canon (second t)) (nth t 2)] t)
+                     r (find* (:parent cc) t')]
+                 (if (contains? cls r) (best r #{}) t')))]
+       canon))))
 
 (defn eq-status
   "Is a = b under conj? :eq, :neq or :unknown. Fresh values are distinct from
@@ -155,16 +173,18 @@
 ;; ---------------------------------------------------------------- projection
 
 (defn project
-  "Keeps the information in `conj` about terms satisfying `keep?` (paths are
-  kept when their root is). Equalities through dropped terms are preserved by
-  rewriting into class representatives first."
+  "Keeps the information in `cs` about terms satisfying `keep?` (paths are
+  kept when their canonical root is). Equalities through dropped terms are
+  preserved by rewriting members into canonical forms first."
   [cs keep?]
   (let [keep* #(or (constant? %) (keep? (root %)))
         rank #(if (keep* %) 0 1)
         canon (canon-fn cs rank)
         cc (congruence cs)
+        member (fn [t] (if (path? t) [:get (canon (second t)) (nth t 2)] t))
         eqs (for [[_ ts] (classes cc)
-                  :let [ks (sort-by (juxt #(if (constant? %) -1 0) pr-str) (distinct (filter keep* ts)))]
+                  :let [ks (sort-by (juxt #(if (constant? %) -1 0) pr-str)
+                                    (distinct (filter keep* (map member ts))))]
                   t (rest ks)]
               [:= (first ks) t])
         others (for [[o a b :as at] cs
@@ -174,7 +194,7 @@
                                  :cmp [:cmp a (canon b) (nth at 3)])]
                      :when (every? keep* (atom-terms at'))]
                  at')]
-    (vec (distinct (concat eqs others)))))
+    (vec (distinct (remove #(every? constant? (atom-terms %)) (concat eqs others))))))
 
 (defn terms-of [cs] (into #{} (mapcat atom-terms) cs))
 

@@ -1,0 +1,29 @@
+;; FSE'24 Fig. 1 / Appendix B, written in the core triplet syntax.
+{:specs
+ {corpus.mem/alloc
+  {:args [size]
+   :pre    [[[:not [:> size 0]] :bot {:rule :mem/bad-size}]]
+   :post   [[[:nil? ret] :eps]
+            [[:some? ret] [:ev :mem/malloc ret]]]
+   :future [[[:some? ret] [:F [:ev :mem/free ret]] {:rule :mem/leak}]
+            [[:nil? ret] [:G [:not-any ret]] {:rule :mem/null-deref}]]}
+  corpus.mem/free
+  {:args [p]
+   :pre    [[[:some? p] [:P [:ev :mem/malloc p]] {:rule :mem/free-unallocated}]]
+   :post   [[[:nil? p] :eps]
+            [[:some? p] [:ev :mem/free p]]]
+   :future [[[:some? p] [:G [:not-any p]] {:rule :mem/use-after-free}]]}
+  corpus.mem/load
+  {:args [p] :post [[true [:ev :mem/deref p]]]}
+  corpus.mem/socket
+  {:args [] :post [[[:< ret 0] :eps] [[:>= ret 0] [:ev :net/open ret]]]
+   :future [[[:>= ret 0] [:F [:ev :net/close ret]] {:rule :net/leak}]]}
+  corpus.mem/close
+  {:args [fd] :post [[true [:ev :net/close fd]]]}
+  corpus.mem/bind
+  {:args [fd] :post [[true [:ev :net/use fd]]]}
+  corpus.mem/listen
+  {:args [fd] :post [[true [:ev :net/use fd]]]}
+  corpus.mem/gethostbyaddr
+  {:args [addr] :post [[true :eps]]
+   :future [[[:nil? ret] [:G [:not-any ret]] {:rule :net/unchecked-null}]]}}}

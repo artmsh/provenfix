@@ -1,0 +1,27 @@
+;; Built-in semantics for clojure.core higher-order functions and escape sinks.
+;; HOFs run their callback zero or one time (the paper's single loop unfolding).
+{:hofs
+ {clojure.core/run!    {:invokes 0 :times :many :arity 2}
+  clojure.core/mapv    {:invokes 0 :times :many :arity 2}
+  clojure.core/filterv {:invokes 0 :times :many :arity 2}
+  clojure.core/map     {:invokes 0 :times :many :arity 2}
+  clojure.core/keep    {:invokes 0 :times :many :arity 2}
+  clojure.core/filter  {:invokes 0 :times :many :arity 2}
+  clojure.core/remove  {:invokes 0 :times :many :arity 2}
+  clojure.core/mapcat  {:invokes 0 :times :many :arity 2}
+  clojure.core/reduce  {:invokes 0 :times :many :arity 2 :pass [:fresh :fresh]}
+  clojure.core/reduce-kv {:invokes 0 :times :many :arity 3 :pass [:fresh :fresh :fresh]}
+  clojure.core/some    {:invokes 0 :times :many :arity 2}
+  clojure.core/every?  {:invokes 0 :times :many :arity 2}
+  clojure.core/apply   {:invokes 0 :times :once :arity 2}}
+ :escapes
+ {clojure.core/reset!       #{1}
+  clojure.core/swap!        #{2 3 4 5}
+  clojure.core/vreset!      #{1}
+  clojure.core/conj!        #{1}
+  clojure.core/assoc!       #{2}
+  clojure.core/future-call  #{0}
+  clojure.core/send         #{2 3 4}
+  clojure.core/send-off     #{2 3 4}
+  clojure.core/deliver      #{1}
+  clojure.core/alter-var-root #{1 2}}}

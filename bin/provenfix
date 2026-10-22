@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Runs provenfix inside the current project's classpath: the target namespaces
+# are loaded for macroexpansion (frontend F1), so the project's own deps.edn
+# (plus aliases in PROVENFIX_ALIASES, e.g. ":dev:test") must be on the path.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+aliases="${PROVENFIX_ALIASES:-}"
+exec clojure -Sdeps "{:aliases {:provenfix {:extra-deps {io.github.art/provenfix {:local/root \"$here\"}}}}}" \
+  -M${aliases}:provenfix -m provenfix.main "$@"
