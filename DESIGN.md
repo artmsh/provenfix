@@ -182,7 +182,7 @@ The recommendation is to build F1 first. It is the fastest route to the precise 
 | M5 | LSP server with diagnostics and code actions; optional clojure-lsp shim; F2 if required | AC7 |
 | M6 | Real-world evaluation, deferred traces for laziness (A.7), bag predicates, protocol/multimethod dispatch unions | AC8 |
 
-## 8a. M6 results (2026-10-22, commit 947790f)
+## 8a. M6 results (2026-10-22, commit 207b716)
 
 Shipped specs only (`libs.edn`, one `:java/closeable` lifecycle), `--no-cache`, mode `bugs`. Findings were triaged by hand: *true* means the handle really is not closed on that path; *low* means the true leak only holds memory or native buffers until GC (in-memory or gzip streams).
 
@@ -205,7 +205,7 @@ Open-source false positives by cause:
 
 The private true positives include non-pooled JDBC connections opened on every call, and a read-only connection left idle in a transaction for a whole daily job. The remainder are reader/stream leaks on normal and exceptional paths, and protocol extensions that hand a fresh stream to `setBinaryStream`, which the dispatch union found.
 
-Recall evidence:
+Identities, not just counts, were checked against the earlier hand triage: every triaged private finding reappears with the same function and path kind. Recall evidence:
 - a grep of the largest private service (1206 fns) found no open outside `with-open`, and the analysis found 0;
 - the A.7, bag and dispatch fixtures are mutation-checked: removing any one mechanism fails at least one fixture.
 
@@ -221,7 +221,7 @@ Engine fixes driven by the open-source run, each with a corpus fixture:
 Analysis loss:
 - 12 vars hit the path cap and 2 exceed the work budget (10⁶ steps), all in the two largest services;
 - 2 private library namespaces and 1 aws-api namespace do not load because of missing optional dependencies;
-- the largest service (749 files, 7.5k fns) takes 8.3 min on a quiet laptop, against about 4 min before laziness and bags. The budget change explains about one minute of it: the two functions the old 20 s limit cut off now run to completion. The rest of the gap is unexplained and not yet profiled; per-function step counts do not depend on the machine.
+- the largest service (749 files, 7.5k fns) takes 6.6 min on a quiet laptop, against about 4 min before laziness and bags. The budget change explains about one minute of it: the two functions the old 20 s limit cut off now run to completion. The rest of the gap is unexplained and not yet profiled; per-function step counts do not depend on the machine.
 
 ## 9. Open question
 
