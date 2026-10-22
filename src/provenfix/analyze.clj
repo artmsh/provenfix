@@ -338,6 +338,9 @@
                                    (abrupt? st') [st']
                                    (and (= :ret (:collect step)) (term? (:val st')))
                                    (with st' [:= (elem ret) (:val st')])
+                                   ;; reduce: the result is the last accumulator
+                                   (and (= :value (:collect step)) (term? (:val st')))
+                                   (with st' [:= ret (:val st')])
                                    (and (= :input (:collect step)) coll)
                                    (with st' [:= (elem ret) (elem coll)])
                                    :else [st'])]
@@ -461,12 +464,16 @@
       (clojure.core/= clojure.core/identical?) (when (= 2 (count args)) [(bool-val ctx st [:= a b])])
       clojure.core/not= (when (= 2 (count args)) [(bool-val ctx st [:not= a b])])
       clojure.core/get (when (and (keyword? b) (= 2 (count args)) (term? a)) [(set-val st [:get a b])])
-      clojure.core/assoc (when (and (odd? (count args)) (every? keyword? (take-nth 2 (rest args))))
+      clojure.core/assoc (when (and (odd? (count args))
+                                    (<= (count (remove keyword? (take-nth 2 (rest args)))) 1))
+                           ;; keyword keys are fields; one computed key stores the map's
+                           ;; representative element (bag predicates), so ownership of what
+                           ;; (reduce (fn [m k] (assoc m k (open k))) {} ks) builds stays with the map
                            (let [m (fresh ctx)]
                              (for [pi (pure/add (:pi st)
                                                 (into [:and] (for [[k v] (partition 2 (rest args))
                                                                    :when (term? v)]
-                                                               [:= [:get m k] v])))]
+                                                               (if (keyword? k) [:= [:get m k] v] [:= (elem m) v]))))]
                                (-> st (assoc :pi pi) (set-val m)))))
       (clojure.core/identity clojure.core/doall clojure.core/dorun) (when (= 1 (count args)) [(set-val st a)])
       ;; destructuring tests seq? to support kwargs; tracked values are maps
@@ -774,17 +781,27 @@
        :map (let [m (fresh ctx)]
               (for [[s vs] (ev-seq ctx st (mapcat identity (:entries n)))
                     s' (if (abrupt? s) [s]
-                           (assume s (into [:and true]
-                                           (for [[k v] (partition 2 vs)
-                                                 :when (and (keyword? k) (term? v))]
-                                             [:= [:get m k] v]))))]
+                           (assume s (let [kvs (partition 2 vs)
+                                           computed (remove (comp keyword? first) kvs)]
+                                       (into [:and true]
+                                             (concat
+                                              (for [[k v] kvs :when (and (keyword? k) (term? v))]
+                                                [:= [:get m k] v])
+                                              ;; one computed key: the map's representative element
+                                              (when (= 1 (count computed))
+                                                (let [[[_ v]] computed]
+                                                  (when (term? v) [[:= (elem m) v]]))))))))]
                 (if (abrupt? s') s'
                     (let [d (deferred-of s' vs)]
                       (cond-> (-> s' (assoc-in [:types m] "clojure.lang.PersistentArrayMap") (set-val m))
                         (seq d) (assoc-in [:deferred m] d))))))
        :coll (for [[s vs] (ev-seq ctx st (:items n))]
                (if (abrupt? s) s
-                   (let [v (fresh ctx) d (deferred-of s vs)]
+                   (let [v (fresh ctx) d (deferred-of s vs)
+                         ;; [x]: x is the representative element
+                         s (or (when (and (= 1 (count vs)) (term? (first vs)))
+                                 (first (assume s [:and [:= (elem v) (first vs)] [:= [:get v empty-key] false]])))
+                               s)]
                      (cond-> (set-val s v) (seq d) (assoc-in [:deferred v] d)))))
        :fn (let [f (fresh ctx)]
              [(-> st (assoc-in [:closures f] {:kind :fn :arities (:arities n) :env (:env st) :self (:self n)})

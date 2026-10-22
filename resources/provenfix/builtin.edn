@@ -12,8 +12,8 @@
   clojure.core/filter  {:invokes 0 :times :many :arity 2 :lazy true :collect :input}
   clojure.core/remove  {:invokes 0 :times :many :arity 2 :lazy true :collect :input}
   clojure.core/mapcat  {:invokes 0 :times :many :arity 2 :lazy true :collect :ret}
-  clojure.core/reduce  {:invokes 0 :times :many :arity 2 :pass [:fresh :fresh]}
-  clojure.core/reduce-kv {:invokes 0 :times :many :arity 3 :pass [:fresh :fresh :fresh]}
+  clojure.core/reduce  {:invokes 0 :times :many :arity 2 :pass [:fresh :fresh] :collect :value}
+  clojure.core/reduce-kv {:invokes 0 :times :many :arity 3 :pass [:fresh :fresh :fresh] :collect :value}
   clojure.core/some    {:invokes 0 :times :many :arity 2}
   clojure.core/every?  {:invokes 0 :times :many :arity 2}
   clojure.core/apply   {:invokes 0 :times :once :arity 2}

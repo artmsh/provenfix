@@ -37,3 +37,21 @@
   [fs]
   (let [rs (mapv io/reader fs)]
     (.close (first rs))))
+
+(defn ^{:provenfix/expect #{}}
+  readers-by-name
+  "Values stored under computed keys belong to the map the reduce returns."
+  [fs]
+  (reduce (fn [m f] (assoc m f (io/reader f))) {} fs))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  readers-by-name-counted [fs]
+  (count (readers-by-name fs)))
+
+(defn ^{:provenfix/expect #{}}
+  reader-under-computed-key [k f]
+  {k (io/reader f)})
+
+(defn ^{:provenfix/expect #{}}
+  singleton-closed [f]
+  (run! #(.close %) [(io/reader f)]))
