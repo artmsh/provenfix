@@ -76,7 +76,8 @@
   (with-open [in (java.io.FileInputStream. ^String path)]
     (.read in)))
 
-(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]
+                            [:java.closeable/must-close :leak :throw]}}
   stream-leak [path]
   (let [in (java.io.FileInputStream. ^String path)]
     (.read in)))
