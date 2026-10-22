@@ -207,7 +207,6 @@ The private true positives include non-pooled JDBC connections opened on every c
 
 Recall evidence:
 - a grep of the largest private service (1206 fns) found no open outside `with-open`, and the analysis found 0;
-- next.jdbc reports nothing after the idempotent-close fix;
 - the A.7, bag and dispatch fixtures are mutation-checked: removing any one mechanism fails at least one fixture.
 
 Engine fixes driven by the open-source run, each with a corpus fixture:
@@ -217,12 +216,12 @@ Engine fixes driven by the open-source run, each with a corpus fixture:
 - handles created inside a lazy body are not deferred;
 - `reduce` returns its last accumulator;
 - `assoc` and map literals with one computed key, and singleton collections, set the representative element;
-- `merge`/`into`/`concat`/`vec`/`set`/`conj` transfer ownership to the result's element.
+- when `merge`/`into`/`concat`/`vec`/`set`/`conj` move exactly one obligated handle, it becomes the result's element; the original binding still names it, so closing either one discharges the obligation (a first version rewrote obligations and broke closing the original, fixtures `merged-ctx-closed-by-with-open` and `conj-then-close-original`). With several handles nothing is recorded, so closing them through the result goes unseen.
 
 Analysis loss:
 - 12 vars hit the path cap and 2 exceed the work budget (10⁶ steps), all in the two largest services;
 - 2 private library namespaces and 1 aws-api namespace do not load because of missing optional dependencies;
-- the largest service (749 files, 7.5k fns) takes 8.3 min on a quiet laptop, against about 4 min before laziness and bags. Part of the difference is the budget change: the old 20 s limit cut off functions that the step budget lets finish.
+- the largest service (749 files, 7.5k fns) takes 8.3 min on a quiet laptop, against about 4 min before laziness and bags. The budget change explains about one minute of it: the two functions the old 20 s limit cut off now run to completion. The rest of the gap is unexplained and not yet profiled; per-function step counts do not depend on the machine.
 
 ## 9. Open question
 

@@ -67,3 +67,14 @@
 (defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
   merged-and-dropped [k f headers]
   (count (merge headers (reader-under-computed-key k f))))
+
+(defn ^{:provenfix/expect #{}}
+  merged-ctx-closed-by-with-open [opts f]
+  (with-open [s (io/input-stream f)]
+    (count (merge opts {:stream s}))))
+
+(defn ^{:provenfix/expect #{}}
+  conj-then-close-original [rs f]
+  (let [r (io/reader f)]
+    (count (conj rs r))
+    (.close r)))

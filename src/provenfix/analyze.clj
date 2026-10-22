@@ -205,16 +205,29 @@
         (update :hist conj {:l ::consume :v v :loc loc})
         (update :obls (fn [os] (filterv (fn [o] (not-any? #(owned? (c %)) (re/values (:f o)))) os))))))
 
-(declare elem)
+(declare elem assume)
 
-(defn- transfer
-  "Obligations on what `from` holds now name the representative element of
-  `to` (merge/into/concat/conj build one collection out of several)."
-  [st from to]
+(defn- owned-terms
+  "Canonical terms of pending obligations that v holds (v itself or its fields)."
+  [st v]
+  (let [c (canon st) owned? (owned-by st v)]
+    (into #{} (comp (mapcat (comp re/values :f)) (map c) (filter owned?)) (:obls st))))
+
+(defn- collect-into
+  "merge/into/concat/conj build r out of `froms` (and `items`, added as
+  elements): when exactly one obligated handle moves, it becomes r's
+  representative element. The original binding still names it, so closing
+  either discharges the obligation. With several handles the representative
+  cannot stand for all of them and nothing is recorded (closing through r
+  then goes unseen)."
+  [st r froms items]
   (let [c (canon st)
-        owned? (owned-by st from)]
-    (update st :obls (fn [os]
-                       (mapv (fn [o] (update o :f re/map-values #(if (owned? (c %)) (elem to) %))) os)))))
+        mentioned (into #{} (comp (mapcat (comp re/values :f)) (map c)) (:obls st))
+        moved (into (set (mapcat #(owned-terms st %) froms))
+                    (comp (map c) (filter mentioned)) items)]
+    (if (= 1 (count moved))
+      (or (first (assume st [:= (elem r) (first moved)])) st)
+      st)))
 
 ;; ---------------------------------------------------------------- pure helpers
 
@@ -510,17 +523,12 @@
       clojure.core/count (when (= 1 (count args)) (count-of ctx st a))
       (clojure.core/merge clojure.core/into clojure.core/concat clojure.core/vec clojure.core/set)
       (let [r (fresh ctx)]
-        [(set-val (reduce #(transfer %1 %2 r) st (filter #(and (term? %) (not (pure/constant? %))) args)) r)])
+        [(set-val (collect-into st r (filter #(and (term? %) (not (pure/constant? %))) args) []) r)])
       clojure.core/conj
       (when (seq args)
         (let [r (fresh ctx)
-              st (if (and (term? a) (not (pure/constant? a))) (transfer st a r) st)
-              ;; the added items are themselves elements
-              st (reduce (fn [st x] (if (and (term? x) (not (pure/constant? x)))
-                                      (let [c (canon st) cx (c x)]
-                                        (update st :obls (fn [os] (mapv (fn [o] (update o :f re/map-values #(if (= cx (c %)) (elem r) %))) os))))
-                                      st))
-                         st (rest args))]
+              objs? #(and (term? %) (not (pure/constant? %)))
+              st (collect-into st r (filter objs? [a]) (filter objs? (rest args)))]
           (for [pi (pure/add (:pi st) (if (next args) [:= [:get r empty-key] false] [:and]))]
             (-> st (assoc :pi pi) (set-val r)))))
       clojure.core/chunk-first (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
