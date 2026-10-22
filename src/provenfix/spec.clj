@@ -169,12 +169,20 @@
 
 (defn compile-hof
   "Higher-order functions that call a function argument: {:invokes i :times t
-  :arity n}. The callback receives fresh element values."
-  [k {:keys [invokes times arity pass lazy] :or {times :many}}]
-  (let [args (formals (max (or arity 0) (inc invokes)))]
+  :arity n}. A :many HOF traverses the collection in argument :over (default:
+  the one after the callback) and passes its element; :collect says what the
+  result's elements are (:ret the callback results, :input the traversed
+  elements) and :same-size that it is empty iff the input is."
+  [k {:keys [invokes times arity pass lazy over collect same-size] :or {times :many}}]
+  (let [n (max (or arity 0) (inc invokes))
+        args (formals n)
+        over (or over (when (and (= :many times) (< (inc invokes) n)) (inc invokes)))]
     {:key k :args args :pre [] :lazy (boolean lazy)
      :cases [{:pi [] :ret nil :thrown? false :future []
-              :trace [{:invoke invokes :args (or pass [:fresh]) :times times}]}]
+              :trace [(cond-> {:invoke invokes :args (or pass (if over [:elem] [:fresh])) :times times}
+                        over (assoc :over over)
+                        collect (assoc :collect collect)
+                        same-size (assoc :same-size true))]}]
      :source :primitive}))
 
 (defn compile-escape [k positions arity]

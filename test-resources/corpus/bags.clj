@@ -1,0 +1,39 @@
+(ns corpus.bags
+  "M6 bag predicates: a collection is summarised by one representative
+  element and whether it is empty. A handle opened per element by one
+  traversal is discharged by a close per element in another; an iteration
+  that runs zero times does so only over an empty collection."
+  (:require [clojure.java.io :as io]))
+
+(defn ^{:provenfix/expect #{}}
+  readers-closed-by-run! [fs]
+  (let [rs (mapv io/reader fs)]
+    (run! #(.close %) rs)))
+
+(defn ^{:provenfix/expect #{}}
+  readers-closed-by-doseq [fs]
+  (let [rs (mapv io/reader fs)]
+    (doseq [r rs] (.close r))))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  readers-counted [fs]
+  (let [rs (mapv io/reader fs)]
+    (count rs)))
+
+(defn ^{:provenfix/expect #{}}
+  readers-returned
+  "The caller receives the obligation to close every element."
+  [fs]
+  (mapv io/reader fs))
+
+(defn ^{:provenfix/expect #{}}
+  readers-from-caller [fs]
+  (run! #(.close %) (readers-returned fs)))
+
+(defn ^{:provenfix/expect #{}}
+  first-reader-closed
+  "Known false negative: closing the representative element closes every
+  element (DESIGN §5, bag predicates)."
+  [fs]
+  (let [rs (mapv io/reader fs)]
+    (.close (first rs))))

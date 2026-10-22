@@ -1,16 +1,17 @@
 ;; Built-in semantics for clojure.core higher-order functions and escape sinks.
-;; HOFs run their callback zero or one time (the paper's single loop unfolding).
+;; HOFs run their callback zero or one time (the paper's single loop unfolding);
+;; zero times only over an empty collection (see compile-hof for :collect).
 ;; :lazy ones (map, filter, LazySeq ...) attach the callback's events to the
 ;; result; they happen where the sequence is realised (analyze/realize).
 {:hofs
  {clojure.core/run!    {:invokes 0 :times :many :arity 2}
-  clojure.core/mapv    {:invokes 0 :times :many :arity 2}
-  clojure.core/filterv {:invokes 0 :times :many :arity 2}
-  clojure.core/map     {:invokes 0 :times :many :arity 2 :lazy true}
-  clojure.core/keep    {:invokes 0 :times :many :arity 2 :lazy true}
-  clojure.core/filter  {:invokes 0 :times :many :arity 2 :lazy true}
-  clojure.core/remove  {:invokes 0 :times :many :arity 2 :lazy true}
-  clojure.core/mapcat  {:invokes 0 :times :many :arity 2 :lazy true}
+  clojure.core/mapv    {:invokes 0 :times :many :arity 2 :collect :ret :same-size true}
+  clojure.core/filterv {:invokes 0 :times :many :arity 2 :collect :input}
+  clojure.core/map     {:invokes 0 :times :many :arity 2 :lazy true :collect :ret :same-size true}
+  clojure.core/keep    {:invokes 0 :times :many :arity 2 :lazy true :collect :ret}
+  clojure.core/filter  {:invokes 0 :times :many :arity 2 :lazy true :collect :input}
+  clojure.core/remove  {:invokes 0 :times :many :arity 2 :lazy true :collect :input}
+  clojure.core/mapcat  {:invokes 0 :times :many :arity 2 :lazy true :collect :ret}
   clojure.core/reduce  {:invokes 0 :times :many :arity 2 :pass [:fresh :fresh]}
   clojure.core/reduce-kv {:invokes 0 :times :many :arity 3 :pass [:fresh :fresh :fresh]}
   clojure.core/some    {:invokes 0 :times :many :arity 2}

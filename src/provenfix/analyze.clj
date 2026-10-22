@@ -274,6 +274,13 @@
               st)
           :else (update st :reqs conj {:req fr :rule rule :callee callee :loc loc}))))))
 
+(def ^:private elem-key :provenfix/elem)
+(def ^:private empty-key :provenfix/empty)
+
+(defn- elem
+  "The representative element of collection c (bag predicates, DESIGN §5)."
+  [c] [:get c elem-key])
+
 (defn- inst
   "Instantiates summary values via map m (formals, ret, fresh)."
   [m v] (if (pure/path? v) [:get (inst m (second v)) (nth v 2)] (get m v v)))
@@ -288,9 +295,31 @@
           (map? step)
           (let [{i :invoke args :args times :times} step
                 f (inst m (nth (:args-formals m) i nil))
-                argv (mapv #(if (= :fresh %) (fresh ctx) (inst m %)) args)
-                called (call-closure ctx st f argv loc)]
-            (if (= :many times) (cons st called) called))
+                coll (some->> (:over step) (nth (:args-formals m)) (inst m))
+                coll (when (and coll (not (pure/constant? coll))) coll)
+                ret (get m 'ret)
+                argv (mapv #(cond (= :fresh %) (fresh ctx)
+                                  (= :elem %) (if coll (elem coll) (fresh ctx))
+                                  :else (inst m %))
+                           args)
+                ;; bag predicates (DESIGN §5): zero iterations only over an empty collection
+                with (fn [st f] (for [pi (pure/add (:pi st) f)] (assoc st :pi pi)))
+                size (if (and coll (:same-size step)) [:= [:get ret empty-key] [:get coll empty-key]] [:and])
+                zero (if (and coll (= :many times))
+                       (with st [:and size [:= [:get coll empty-key] true]])
+                       [st])
+                some-iter (if coll (with st [:and size [:= [:get coll empty-key] false]]) [st])
+                called (for [st some-iter
+                             st' (call-closure ctx st f argv loc)
+                             st' (cond
+                                   (abrupt? st') [st']
+                                   (and (= :ret (:collect step)) (term? (:val st')))
+                                   (with st' [:= (elem ret) (:val st')])
+                                   (and (= :input (:collect step)) coll)
+                                   (with st' [:= (elem ret) (elem coll)])
+                                   :else [st'])]
+                         st')]
+            (if (= :many times) (concat zero called) called))
           (= :consume (first step)) [(consume st (inst m (second step)) loc)]
           :else [(emit ctx st [(first step) (inst m (second step))] loc)]))
       states))
@@ -384,6 +413,17 @@
                              :else nil)
     nil))
 
+(defn- count-of
+  "(count c): zero exactly when c is empty (bag predicates)."
+  [ctx st c]
+  (let [n (fresh ctx)]
+    (if (and (term? c) (not (pure/constant? c)))
+      (concat (for [pi (pure/add (:pi st) [:and [:= [:get c empty-key] true] [:= n 0]])]
+                (-> st (assoc :pi pi) (set-val n)))
+              (for [pi (pure/add (:pi st) [:and [:= [:get c empty-key] false] [:> n 0]])]
+                (-> st (assoc :pi pi) (set-val n))))
+      [(set-val st n)])))
+
 (defn- core-call
   "Semantics for clojure.core functions that matter to value tracking.
   Returns states or nil when not handled."
@@ -408,6 +448,30 @@
       (clojure.core/identity clojure.core/doall clojure.core/dorun) (when (= 1 (count args)) [(set-val st a)])
       ;; destructuring tests seq? to support kwargs; tracked values are maps
       clojure.core/seq? [(set-val st false)]
+      ;; bag predicates: doseq/loop traversals see the collection's element;
+      ;; (seq c) is nil exactly when c is empty
+      clojure.core/seq (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
+                         (let [s (fresh ctx)]
+                           (concat
+                            (for [pi (pure/add (:pi st) [:= [:get a empty-key] true])]
+                              (-> st (assoc :pi pi) (set-val nil)))
+                            (for [pi (pure/add (:pi st) [:and [:= [:get a empty-key] false]
+                                                         [:not= s nil] [:not= s false]
+                                                         [:= [:get s empty-key] false]
+                                                         [:= (elem s) (elem a)]])]
+                              (-> st (assoc :pi pi) (set-val s))))))
+      clojure.core/first (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
+                           [(set-val st (elem a))])
+      clojure.core/count (when (= 1 (count args)) (count-of ctx st a))
+      clojure.core/chunk-first (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
+                                 (let [c (fresh ctx)]
+                                   (for [pi (pure/add (:pi st) [:and [:= (elem c) (elem a)] [:= [:get c empty-key] false]])]
+                                     (-> st (assoc :pi pi) (set-val c)))))
+      (clojure.core/next clojure.core/rest clojure.core/chunk-rest)
+      (when (and (= 1 (count args)) (term? a) (not (pure/constant? a)))
+        (let [s (fresh ctx)]
+          (for [pi (pure/add (:pi st) [:= (elem s) (elem a)])]
+            (-> st (assoc :pi pi) (set-val s)))))
       nil)))
 
 ;; ---------------------------------------------------------------- calls
@@ -522,6 +586,14 @@
       (and (= :static (:kind target)) (= "clojure.lang.RT" (:class target)) (= "get" (:method target))
            (= 2 (count args)) (keyword? (second args)) (term? (first args)))
       [(set-val st [:get (first args) (second args)])]
+
+      (and (= :static (:kind target)) (= "clojure.lang.RT" (:class target))
+           (#{"intCast" "longCast" "uncheckedIntCast" "uncheckedLongCast"} (:method target)) (= 1 (count args)))
+      [(set-val st (first args))]
+
+      (and (= :static (:kind target)) (= "clojure.lang.RT" (:class target)) (= "count" (:method target))
+           (= 1 (count args)))
+      (count-of ctx st (first args))
 
       (and (= :static (:kind target)) (static-bool target args))
       [(bool-val ctx st (static-bool target args))]
