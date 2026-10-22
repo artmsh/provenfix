@@ -4,7 +4,8 @@
   streams, and consumed by slurp."
   (:require [clojure.data.xml :as dxml]
             [clojure.java.io :as io]
-            [clojure.zip :as zip])
+            [clojure.zip :as zip]
+            [next.jdbc :as jdbc])
   (:import (java.io BufferedInputStream ByteArrayInputStream InputStreamReader)
            (java.util.zip GZIPInputStream)))
 
@@ -106,3 +107,38 @@
       (InputStreamReader. "UTF-8")
       (dxml/parse)
       (zip/xml-zip)))
+
+(defn- slurp-bytes
+  "Reads a stream to the end without closing it."
+  [^java.io.InputStream in]
+  (.readAllBytes in))
+
+(defn- send-request
+  "Reads the request body synchronously, like aws-api's invoke."
+  [_client req]
+  (some-> req :request :body slurp-bytes count))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  scoped-from-stream
+  "The stream is opened inside a let init and read by the call around it."
+  [f]
+  (let [n (count (slurp-bytes (io/input-stream f)))
+        m (inc n)]
+    m))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]}}
+  body-in-request-map
+  "The stream sits in a request map consumed by the call around it."
+  [client f]
+  (send-request client {:op :put
+                        :request (cond-> {:body (io/input-stream f)}
+                                   client (assoc :client client))}))
+
+(defn ^{:provenfix/expect #{[:java.closeable/must-close :leak :normal]
+                            [:java.closeable/must-close :leak :throw]}}
+  conn-under-statement
+  "with-open closes the statement, not the connection opened inline for it.
+  The connection must outlive the statement: it joins the binding vector."
+  [ds q]
+  (with-open [ps (jdbc/prepare (jdbc/get-connection ds) [q])]
+    (.execute ps)))

@@ -301,24 +301,60 @@
   (let [s (if (= :list (z/tag l)) (some-> (head-sym l) name) (z/string l))]
     (boolean (and s (or (= "new" s) (re-find #"^[\w.$]*[A-Z][\w$]*\.$" s))))))
 
+(def ^:private data-builders
+  "Forms that put a value into a data structure rather than consume it."
+  #{"cond->" "cond->>" "assoc" "assoc-in" "merge" "hash-map" "array-map" "conj" "into"
+    "update" "update-in" "list" "vector" "vec" "set" "hash-set" "doto"})
+
+(defn- find-consumer
+  "The call that consumes the value at `l`, looking through map/vector
+  literals and data builders: {:consumer zloc :depth levels-up}. Nil when the
+  value is a binding's init, a thread's head or inside a binding/fn form."
+  [l]
+  (loop [l l d 0]
+    (let [up (z/up l)]
+      (when up
+        (case (z/tag up)
+          (:map :set) (recur up (inc d))
+          :vector (when-not (some-> (z/up up) head-sym name
+                                    #{"let" "loop" "binding" "with-open" "when-let" "if-let"
+                                      "when-some" "if-some" "fn" "defn" "defn-" "doseq" "for"})
+                    (recur up (inc d)))
+          :list (let [hd (some-> (head-sym up) name)]
+                  (cond (nil? hd) nil
+                        (= (z/position (z/down up)) (z/position l)) nil
+                        (data-builders hd) (recur up (inc d))
+                        (#{"let" "loop" "binding" "with-open" "fn" "defn" "defn-" "->" "->>" "if" "when"
+                           "cond" "case" "do" "try"} hd) nil
+                        :else {:consumer up :depth (inc d)}))
+          nil)))))
+
+(defn- opens?
+  "Does the call at `l` return a handle with a pending obligation (per specs)?"
+  [specs ns-sym l]
+  (let [sym (some-> (head-sym l) (->> (ns-resolve (the-ns ns-sym))) symbol)]
+    (boolean (and sym (some (comp seq :future) (:cases (get-in specs [:fns sym])))))))
+
 (defn- t-bind-inline
-  "A handle opened as an argument and never bound: bind it around its
-  consumer. Inside a -> / ->> thread, split the thread after the step that
+  "A handle opened as an argument and never bound. Mode :bind binds it around
+  its consumer; mode :hoist, when the consumer itself opens a handle that
+  depends on it inside a with-open binding, adds it to that binding vector. Inside a -> / ->> thread, split the thread after the step that
   opens it: (-> x a (Open.) b c) => (with-open [h (-> x a (Open.))] (-> h b c))."
-  [zloc origin-loc rel ns-sym]
+  [mode zloc origin-loc rel specs ns-sym]
   (when-let [open (node-at zloc origin-loc)]
     (let [up (z/up open)
-          h (handle-name (z/string (top-form open)) (:callee rel))
+          ;; names inside docstrings and string literals do not collide
+          h (handle-name (str/replace (z/string (top-form open)) #"\"(\\.|[^\"\\])*\"" "\"\"") (:callee rel))
           bind (fn [init body]
                  (if (and (:interop? rel) (= ".close" (name (:key rel))))
                    (str "(with-open [" h " " init "]\n" body ")")
                    (str "(let [" h " " init "]\n(try " body "\n(finally " (call-text ns-sym rel h) ")))")))]
-      (when (and up (= :list (z/tag up)))
+      (when up
         (let [kids (vec (children up))
               hd (some-> (head-sym up) name)
               idx (count (take-while #(not= (z/position %) (z/position open)) kids))]
           (cond
-            (#{"->" "->>"} hd)
+            (and (= :bind mode) (#{"->" "->>"} hd))
             (let [all (vec (children-with-comments up))
                   oi (count (take-while #(not= (z/position %) (z/position open)) all))
                   before (subvec all 1 (inc oi))
@@ -334,10 +370,33 @@
                                         (thread-step hd h (first after))
                                         (str "(" hd " " h "\n" (join-lines after) ")"))))))))
 
-            (and (pos? idx) (not (#{"let" "loop" "binding" "with-open" "fn" "defn" "defn-"} hd))
-                 (not (constructor? up)))
-            (let [consumer (z/string (z/up (z/replace open (n/token-node (symbol h)))))]
-              (z/root-string (z/replace up (p/parse-string (bind (z/string open) consumer)))))))))))
+            :else
+            (when-let [{:keys [consumer depth]} (find-consumer open)]
+              (let [swapped (z/replace open (n/token-node (symbol h)))
+                    consumer' (nth (iterate z/up swapped) depth)
+                    host (z/up consumer)]
+                (cond
+                  (constructor? consumer) nil
+
+                  ;; (with-open [ps (prepare (get-connection ds) q)] ..): ps depends on the
+                  ;; connection, so the connection joins the binding vector ahead of ps
+                  (opens? specs ns-sym consumer)
+                  (when (and (= :hoist mode) (= :vector (z/tag host))
+                             (= "with-open" (some-> (z/up host) head-sym name)))
+                    (let [elems (map z/string (children host))
+                          i (count (take-while #(not= (z/position %) (z/position consumer)) (children host)))
+                          [pre post] (split-at (* 2 (quot i 2)) elems)]
+                      (z/root-string
+                       (z/replace (z/up consumer')
+                                  (p/parse-string
+                                   (str "[" (str/join "\n" (map #(str/join " " %)
+                                                                 (partition 2 (concat pre [h (z/string open)]
+                                                                                      (assoc (vec post) (- i (count pre))
+                                                                                             (z/string consumer'))))))
+                                        "]"))))))
+
+                  (= :bind mode)
+                  (z/root-string (z/replace consumer' (p/parse-string (bind (z/string open) (z/string consumer'))))))))))))))
 
 ;; ---------------------------------------------------------------- candidates
 
@@ -367,8 +426,9 @@
          (for [rel releases
                :let [release (call-text ns-sym rel handle-src)]
                [label f] (concat
-                          (when-not bf
-                            [[:bind-inline #(t-bind-inline zl (:loc origin) (assoc rel :callee (:callee origin)) ns-sym)]])
+                          (let [rel' (assoc rel :callee (:callee origin))]
+                            [[:bind-inline #(t-bind-inline :bind zl (:loc origin) rel' specs ns-sym)]
+                             [:hoist-binding #(t-bind-inline :hoist zl (:loc origin) rel' specs ns-sym)]])
                           (when (and branch (= :normal path-kind))
                             [[:branch #(t-branch zl branch release text)]])
                           (when bf
@@ -379,7 +439,7 @@
                              (when (= :normal path-kind) [[:tail #(t-tail zl bf release text)]]))))]
            {:template label
             ;; bind-inline names the handle itself
-            :release (when-not (= :bind-inline label) release)
+            :release (when-not (#{:bind-inline :hoist-binding} label) release)
             :text (try (f) (catch Exception _ nil))}))
 
        :violation

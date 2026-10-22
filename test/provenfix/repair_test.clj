@@ -23,7 +23,10 @@
    "wrappers.clj" #{['corpus.wrappers/leaky-user :finally]}
    "realworld.clj" #{['corpus.realworld/first-byte-inline :bind-inline]
                      ['corpus.realworld/first-line-threaded :bind-inline]
-                     ['corpus.realworld/wrapper-leaked :with-open]}})
+                     ['corpus.realworld/wrapper-leaked :with-open]
+                     ['corpus.realworld/scoped-from-stream :bind-inline]
+                     ['corpus.realworld/body-in-request-map :bind-inline]
+                     ['corpus.realworld/conn-under-statement :hoist-binding]}})
 
 (def results
   (delay
