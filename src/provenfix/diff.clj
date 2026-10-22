@@ -79,6 +79,13 @@
              :when (not (re/nullable? (:f fu)))]
          [(boolean (:thrown? c)) (positional summary (:f fu)) (:rule fu)])))
 
+(defn- deferred
+  "Events a lazy return value performs when the caller realises it: a new one
+  obliges callers to realise it before, say, closing the reader it reads."
+  [summary]
+  (set (for [c (:cases summary), ev (:deferred c)]
+         (positional summary ev))))
+
 (defn- preconditions [summary]
   (set (for [p (:pre summary)]
          (positional summary [(:when p) (:req p) (:alias-eq p)]))))
@@ -93,12 +100,15 @@
          :let [new-obl (set/difference (obligations hs) (obligations bs))
                gone-obl (set/difference (obligations bs) (obligations hs))
                new-pre (set/difference (preconditions hs) (preconditions bs))
-               gone-pre (set/difference (preconditions bs) (preconditions hs))]
-         :when (or (seq new-obl) (seq gone-obl) (seq new-pre) (seq gone-pre))]
+               gone-pre (set/difference (preconditions bs) (preconditions hs))
+               new-def (set/difference (deferred hs) (deferred bs))
+               gone-def (set/difference (deferred bs) (deferred hs))]
+         :when (or (seq new-obl) (seq gone-obl) (seq new-pre) (seq gone-pre) (seq new-def) (seq gone-def))]
      {:var (first k) :arity (second k) :private? (contains? (:private head) (first k))
       :args (:args hs)
       :new-obligations new-obl :removed-obligations gone-obl
-      :new-preconditions new-pre :removed-preconditions gone-pre})))
+      :new-preconditions new-pre :removed-preconditions gone-pre
+      :new-deferred new-def :removed-deferred gone-def})))
 
 ;; ---------------------------------------------------------------- analysis loss
 
@@ -181,7 +191,8 @@
 (defn- show-positional [args x]
   (walk/postwalk-replace (zipmap (map #(symbol (str "$" %)) (range)) args) x))
 
-(defn- print-drift [{:keys [var arity args new-obligations removed-obligations new-preconditions removed-preconditions]}]
+(defn- print-drift [{:keys [var arity args new-obligations removed-obligations new-preconditions removed-preconditions
+                            new-deferred removed-deferred]}]
   (let [named #(show-positional args %)
         show-pre (fn [[w r a]] (str (pr-str (named w)) " ⇒ " (re/show (named r)) (when a (str " " (pr-str (named a))))))]
     (println (format "contract drift: %s/%s" var arity))
@@ -190,7 +201,9 @@
     (doseq [[thrown? f rule] removed-obligations]
       (println (format "  - no longer requires %s%s [%s]" (re/show (named f)) (if thrown? " (after it throws)" "") rule)))
     (doseq [p new-preconditions] (println "  + new precondition" (show-pre p)))
-    (doseq [p removed-preconditions] (println "  - dropped precondition" (show-pre p)))))
+    (doseq [p removed-preconditions] (println "  - dropped precondition" (show-pre p)))
+    (doseq [e new-deferred] (println "  + result is lazy: realising it performs" (re/show-event (named e))))
+    (doseq [e removed-deferred] (println "  - result no longer defers" (re/show-event (named e))))))
 
 (defn gate
   "Exit code: 1 when the change introduces findings, hides analysis, edits the
@@ -198,7 +211,8 @@
   public vars under --fail-on-drift."
   [r opts]
   (let [gating-drift (filter (fn [d] (and (not (:private? d))
-                                          (or (seq (:new-obligations d)) (seq (:new-preconditions d)))))
+                                          (or (seq (:new-obligations d)) (seq (:new-preconditions d))
+                                              (seq (:new-deferred d)))))
                              (:drift r))]
     (if (or (seq (:new r))
             (seq (-> r :incomparable :files))

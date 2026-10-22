@@ -102,6 +102,11 @@
       ;; the patch weakens its own judge: commit! no longer closes a transaction
       (put ".provenfix/specs.edn" (str/replace specs "corpus.db/commit!   {:handle 0 :throws true}\n" ""))
       (commit "weaken-spec" renamed-src)
+      ;; lines reads a caller-owned reader; lazy-lines defers the reads to the caller
+      (put "src/app/lines.clj" "(ns app.lines)\n\n(defn lines [r]\n  (mapv count (line-seq r)))\n")
+      (commit "eager" renamed-src)
+      (put "src/app/lines.clj" "(ns app.lines)\n\n(defn lines [r]\n  (map count (line-seq r)))\n")
+      (commit "lazy" renamed-src)
       ;; the working tree (default head, source of spec files) stays on the original specs
       (git! dir "checkout" "-q" "rename")
       dir)))
@@ -173,3 +178,11 @@
     (is (= {:files #{} :vars {'a/f #{"boom"}}} (diff/incomparable b h)))
     (is (= {:files #{"src/a.clj"} :vars {}} (diff/incomparable {:findings [] :errors [] :warnings []} shared)))
     (is (= {:files #{} :vars {}} (diff/incomparable shared shared)))))
+
+(deftest returning-a-lazy-read-is-drift
+  (let [r (run "eager" "lazy")
+        d (first (filter #(= 'app.lines/lines (:var %)) (:drift r)))]
+    (is (= #{[:java.closeable/use '$0]} (:new-deferred d)))
+    (is (empty? (:new r)))
+    (is (= 1 (diff/gate r {:fail-on-drift true})))
+    (is (= 0 (diff/gate r {})))))

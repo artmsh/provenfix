@@ -14,7 +14,8 @@
   that event. At function exit an obligation that is not nullable becomes part
   of the inferred future when it mentions only parameters/ret, and is a leak
   otherwise. Values whose identity cannot be decided are assumed distinct."
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [provenfix.pure :as pure]
             [provenfix.re :as re]))
 
@@ -881,6 +882,12 @@
 (defn- arity-key [sym {:keys [params variadic?]}]
   (if variadic? [sym [:variadic (dec (count params))]] [sym (count params)]))
 
+(def analyser-version
+  "Fingerprint of the analyser's own source: a cached summary computed by an
+  older analyser (say, before :deferred existed) must not be reused."
+  (delay (hash (for [n ["analyze" "frontend" "pure" "re" "spec"]]
+                 (some-> (io/resource (str "provenfix/" n ".clj")) slurp)))))
+
 (defn analyze-program
   "fns: {var-sym {:arities [...] :loc ..}}. Returns {:summaries :findings :warnings :cache}.
   :cache maps [var hash] -> {:summaries :findings :warnings} for non-recursive vars; the
@@ -896,7 +903,7 @@
         graph (into {} (for [[s {:keys [arities]}] fns]
                          [s (into #{} (filter fns) (calls arities))]))
         all-calls (into {} (for [[s {:keys [arities]}] fns] [s (calls arities)]))
-        spec-fp (hash specs)
+        spec-fp (hash [@analyser-version specs])
         trace? (some? (System/getenv "PROVENFIX_TRACE"))
         new-cache (atom {})]
     (doseq [scc (sccs graph)]
