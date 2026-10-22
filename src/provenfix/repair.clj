@@ -410,7 +410,10 @@
   (let [p (:parsed base)
         ns-sym (get-in p [file :ns])
         parsed (assoc p file (fe/analyze-source file text ns-sym))]
-    (core/analyze-parsed specs parsed mode)))
+    ;; summaries of vars the patch does not reach (directly or through callees)
+    ;; come from the base run's cache: a candidate costs the changed vars, not
+    ;; the whole program
+    (core/analyze-parsed specs parsed mode :cache (:cache base))))
 
 (defn- ids [r] (set (map :id (:findings r))))
 
