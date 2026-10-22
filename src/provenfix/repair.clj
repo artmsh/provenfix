@@ -125,7 +125,8 @@
         c (col-of lf)
         body-text (str/join (str "\n" (apply str (repeat (+ c 1) " "))) (map z/string body))
         inner (if (seq after)
-                (str "(let [" (str/join " " after) "]\n" (apply str (repeat (+ c 5) " "))
+                (str "(let [" (str/join "\n" (map #(str/join " " %) (partition-all 2 after))) "]\n"
+                     (apply str (repeat (+ c 5) " "))
                      (indent body-text 4) ")")
                 body-text)
         new (str "(" head " [" (str/join " " before) "]\n" (apply str (repeat (+ c 1) " "))
