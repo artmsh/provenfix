@@ -182,7 +182,7 @@ The recommendation is to build F1 first. It is the fastest route to the precise 
 | M5 | LSP server with diagnostics and code actions; optional clojure-lsp shim; F2 if required | AC7 |
 | M6 | Real-world evaluation, deferred traces for laziness (A.7), bag predicates, protocol/multimethod dispatch unions | AC8 |
 
-## 8a. M6 results (2026-10-22, commit 207b716)
+## 8a. M6 results (2026-10-22, commit 6c3e092)
 
 Shipped specs only (`libs.edn`, one `:java/closeable` lifecycle), `--no-cache`, mode `bugs`. Findings were triaged by hand: *true* means the handle really is not closed on that path; *low* means the true leak only holds memory or native buffers until GC (in-memory or gzip streams).
 
@@ -195,7 +195,7 @@ Shipped specs only (`libs.edn`, one `:java/closeable` lifecycle), `--no-cache`, 
 | migratus 8c7fa94 | 9 | 226 | 2 | 0 | 2 | 0/2 |
 | aws-api b4162ea | 33 | 324 | 4 | 0 | 4 | 0/4 |
 | **open source total** | 73 | 1298 | 14 | 5 (5) | 9 | 36 % |
-| private monorepo (35 projects) | 1084 | 10804 | 37 | 35 (17) | 2 | 95 % |
+| private monorepo (35 projects) | 1084 | 10804 | 36 | 35 (17) | 1 | 97 % |
 
 Open-source false positives by cause:
 - an in-memory stream stored in a structure the analysis cannot follow (aws-api ×4: a map whose key and value are both computed; `merge` over a `reduce-kv`; the exceptional path of an `io/reader` over a byte array);
@@ -218,10 +218,12 @@ Engine fixes driven by the open-source run, each with a corpus fixture:
 - `assoc` and map literals with one computed key, and singleton collections, set the representative element;
 - when `merge`/`into`/`concat`/`vec`/`set`/`conj` move exactly one obligated handle, it becomes the result's element; the original binding still names it, so closing either one discharges the obligation (a first version rewrote obligations and broke closing the original, fixtures `merged-ctx-closed-by-with-open` and `conj-then-close-original`). With several handles nothing is recorded, so closing them through the result goes unseen.
 
+Repair (`fix`, dry run, every patch re-verified): 13 of the 16 private true leaks in the six smaller services that have them get a verified patch. Each was also read by hand for semantics, for example that `jdbc/execute!` realises its rows before the inserted `with-open` closes the connection. Most use the `bind-inline` template, which binds a handle opened as a call argument and splits a `->` thread after the step that opens it; one, a JDBC connection, uses `finally`. The 3 left are exceptional-path leaks inside threads over `io/reader`. Hand review found one wrong patch, verified by the analyser: it closed a stream right after handing it to a Closeable wrapper (`ReadableWorkbook`) that reads it lazily. Two fixes followed: an unspecified Closeable constructor now owns its arguments, which also removed that private false positive, and `bind-inline` never binds around a constructor (fixture `handed-to-plain-wrapper`, mutation-checked).
+
 Analysis loss:
 - 12 vars hit the path cap and 2 exceed the work budget (10⁶ steps), all in the two largest services;
 - 2 private library namespaces and 1 aws-api namespace do not load because of missing optional dependencies;
-- the largest service (749 files, 7.5k fns) takes 6.6 min on a quiet laptop, against about 4 min before laziness and bags. The budget change explains about one minute of it: the two functions the old 20 s limit cut off now run to completion. The rest of the gap is unexplained and not yet profiled; per-function step counts do not depend on the machine.
+- the largest service (749 files, 7.5k fns) takes 6.6–7.4 min on a quiet laptop, against about 4 min before laziness and bags. The budget change explains about one minute of it: the two functions the old 20 s limit cut off now run to completion. The rest of the gap is unexplained and not yet profiled; per-function step counts do not depend on the machine.
 
 ## 9. Open question
 
