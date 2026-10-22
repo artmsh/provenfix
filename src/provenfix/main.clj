@@ -53,7 +53,7 @@
                       {:ruleId (subs (str rule) 1)
                        :level (if (= kind :pre) "warning" "error")
                        :message {:text msg}
-                       :partialFingerprints {:provenfix/v1 (pr-str id)}
+                       :partialFingerprints {"provenfix/v1" (pr-str id)}
                        :locations [{:physicalLocation
                                     {:artifactLocation {:uri (:file loc)}
                                      :region {:startLine (:line loc) :startColumn (:column loc)}}}]})}]})
